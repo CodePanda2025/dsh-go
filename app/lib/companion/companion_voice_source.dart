@@ -204,6 +204,8 @@ class CompanionVoiceSettings {
     this.customHeaders = '',
     this.customBody = '{"text": "{text}"}',
     this.customField = '',
+    this.openaiBindingBlocked = false,
+    this.customBindingBlocked = false,
   });
 
   final bool on;
@@ -249,6 +251,15 @@ class CompanionVoiceSettings {
   /// when the reply is the audio itself.
   final String customField;
 
+  // Transient recovery state: an interrupted destination/credential save
+  // must not turn an unverified persisted pair into an external request.
+  final bool openaiBindingBlocked;
+  final bool customBindingBlocked;
+
+  bool get bindingBlocked =>
+      (source == CompanionVoiceSource.openai && openaiBindingBlocked) ||
+      (source == CompanionVoiceSource.custom && customBindingBlocked);
+
   CompanionVoicePreset get presetInfo => companionVoicePreset(preset);
 
   /// The voice chosen for the current preset (its first until one is picked).
@@ -264,14 +275,16 @@ class CompanionVoiceSettings {
   }
 
   /// Whether the chosen source has what it needs to be asked at all.
-  bool get configured => switch (source) {
-    // Who pays is only known when asking (deepseek_speech.dart).
-    CompanionVoiceSource.deepseek || CompanionVoiceSource.system => true,
-    CompanionVoiceSource.preset =>
-      presetKey.trim().isNotEmpty && (cloning ? cloneSample.isNotEmpty : presetVoice.trim().isNotEmpty),
-    CompanionVoiceSource.openai => openaiBase.trim().isNotEmpty && openaiVoice.trim().isNotEmpty,
-    CompanionVoiceSource.custom => customUrl.trim().isNotEmpty,
-  };
+  bool get configured =>
+      !bindingBlocked &&
+      (switch (source) {
+        // Who pays is only known when asking (deepseek_speech.dart).
+        CompanionVoiceSource.deepseek || CompanionVoiceSource.system => true,
+        CompanionVoiceSource.preset =>
+          presetKey.trim().isNotEmpty && (cloning ? cloneSample.isNotEmpty : presetVoice.trim().isNotEmpty),
+        CompanionVoiceSource.openai => openaiBase.trim().isNotEmpty && openaiVoice.trim().isNotEmpty,
+        CompanionVoiceSource.custom => customUrl.trim().isNotEmpty,
+      });
 
   CompanionVoiceSettings copyWith({
     bool? on,
@@ -294,6 +307,8 @@ class CompanionVoiceSettings {
     String? customHeaders,
     String? customBody,
     String? customField,
+    bool? openaiBindingBlocked,
+    bool? customBindingBlocked,
   }) => CompanionVoiceSettings(
     on: on ?? this.on,
     follow: follow ?? this.follow,
@@ -315,6 +330,8 @@ class CompanionVoiceSettings {
     customHeaders: customHeaders ?? this.customHeaders,
     customBody: customBody ?? this.customBody,
     customField: customField ?? this.customField,
+    openaiBindingBlocked: openaiBindingBlocked ?? this.openaiBindingBlocked,
+    customBindingBlocked: customBindingBlocked ?? this.customBindingBlocked,
   );
 
   /// The part kept in plain preferences: no keys, no headers.
@@ -424,6 +441,12 @@ abstract class VoiceOutputSettingsController extends Notifier<CompanionVoiceSett
   int _saveRevision = 0;
   final _dirtySecrets = <String>{};
   bool _dirtyOn = false;
+  static const _bindingMarker = 'pendingVoiceBindings';
+  final _pendingBindings = <CompanionVoiceSource>{};
+  final _unverifiedBindings = <CompanionVoiceSource>{};
+  static const _directBindings = {CompanionVoiceSource.openai, CompanionVoiceSource.custom};
+  final _unreadBindings = <CompanionVoiceSource>{};
+  bool _plainUnknown = true;
 
   @override
   CompanionVoiceSettings? build() {
@@ -431,6 +454,12 @@ abstract class VoiceOutputSettingsController extends Notifier<CompanionVoiceSett
     _saveFailed = saved;
     _dirtySecrets.clear();
     _dirtyOn = false;
+    _pendingBindings.clear();
+    _unverifiedBindings.clear();
+    _unreadBindings
+      ..clear()
+      ..addAll(_directBindings);
+    _plainUnknown = true;
     ref.onDispose(saved.dispose);
     _loaded = _load();
     return null;
@@ -445,11 +474,27 @@ abstract class VoiceOutputSettingsController extends Notifier<CompanionVoiceSett
   }
 
   Future<void> _load() async {
+    final status = _saveFailed;
+    bool active() => ref.mounted && identical(status, _saveFailed);
     try {
       final prefs = await SharedPreferences.getInstance();
+      if (!active()) return;
       final raw = prefs.getString(_plainKey);
+      final decoded = raw == null ? null : jsonDecode(raw);
+      _plainUnknown = raw != null && decoded is! Map;
+      if (_plainUnknown) _unverifiedBindings.addAll(_directBindings);
+      if (decoded is Map && decoded.containsKey(_bindingMarker)) {
+        final marker = decoded[_bindingMarker];
+        if (marker is List && marker.isNotEmpty && marker.every((value) => value == 'openai' || value == 'custom')) {
+          _unverifiedBindings.addAll(marker.map((value) => CompanionVoiceSource.values.byName(value as String)));
+        } else {
+          // An unreadable marker cannot prove either dynamic binding is safe.
+          _unverifiedBindings.addAll([CompanionVoiceSource.openai, CompanionVoiceSource.custom]);
+        }
+      }
+      _pendingBindings.addAll(_unverifiedBindings);
       var settings = CompanionVoiceSettings.fromPlain(
-        raw == null ? null : jsonDecode(raw),
+        decoded,
         on: prefs.getBool(_onKey) ?? defaults.on,
         defaults: defaults,
       );
@@ -457,21 +502,80 @@ abstract class VoiceOutputSettingsController extends Notifier<CompanionVoiceSett
         final keys = await _secure.read(key: _presetKeysKey);
         final decoded = keys == null ? null : jsonDecode(keys);
         settings = settings.copyWith(
-          openaiKey: await _secure.read(key: _openaiKeyKey) ?? '',
-          customHeaders: await _secure.read(key: _headersKey) ?? '',
+          openaiKey: _unverifiedBindings.contains(CompanionVoiceSource.openai)
+              ? ''
+              : await _secure.read(key: _openaiKeyKey) ?? '',
+          customHeaders: _unverifiedBindings.contains(CompanionVoiceSource.custom)
+              ? ''
+              : await _secure.read(key: _headersKey) ?? '',
           presetKeys: {
             if (decoded is Map)
               for (final MapEntry(:key, :value) in decoded.entries)
                 if (key is String && value is String) key: value,
           },
         );
+        if (active()) _unreadBindings.removeWhere((binding) => !_unverifiedBindings.contains(binding));
       } on Object {
-        // No secure storage (tests, a broken keystore): no keys, nothing else lost.
+        // A secure read refusal is unknown, not proof that stored credentials are empty.
       }
-      if (ref.mounted && state == null) state = settings;
+      if (active() && raw == null) {
+        // A missing plain record cannot bind any retained dynamic credential
+        // to its old destination. Fresh installations with known empty slots
+        // continue normally; uncertain or nonempty slots stay unverified.
+        if (_unreadBindings.contains(CompanionVoiceSource.openai) || settings.openaiKey.isNotEmpty) {
+          _unverifiedBindings.add(CompanionVoiceSource.openai);
+          settings = settings.copyWith(openaiKey: '');
+        }
+        if (_unreadBindings.contains(CompanionVoiceSource.custom) || settings.customHeaders.isNotEmpty) {
+          _unverifiedBindings.add(CompanionVoiceSource.custom);
+          settings = settings.copyWith(customHeaders: '');
+        }
+        _pendingBindings.addAll(_unverifiedBindings);
+      }
+      if (active() && state == null) state = _withBindingStatus(settings);
+      if (active() && _unverifiedBindings.isNotEmpty) {
+        if (state != null) state = _withBindingStatus(state!);
+        status.value = true;
+      }
     } on Object {
-      if (ref.mounted && state == null) state = defaults;
+      if (active()) {
+        _plainUnknown = true;
+        _pendingBindings.addAll(_directBindings);
+        _unverifiedBindings.addAll(_directBindings);
+        if (state == null) state = _withBindingStatus(defaults);
+        status.value = true;
+      }
     }
+  }
+
+  CompanionVoiceSettings _withBindingStatus(CompanionVoiceSettings settings) => settings.copyWith(
+    openaiBindingBlocked: _unverifiedBindings.contains(CompanionVoiceSource.openai),
+    customBindingBlocked: _unverifiedBindings.contains(CompanionVoiceSource.custom),
+  );
+
+  String _plainRecord(CompanionVoiceSettings next, Set<CompanionVoiceSource> pending) => jsonEncode({
+    ...next.plain(),
+    if (pending.isNotEmpty) _bindingMarker: pending.map((source) => source.name).toList(),
+  });
+
+  Future<bool> _queuePlain(Future<bool> Function() action) {
+    Future<bool> run() async {
+      try {
+        return await action();
+      } on Object {
+        return false;
+      }
+    }
+
+    final preceding = _plainTail;
+    final saved = preceding == null ? run() : preceding.then((_) => run());
+    _plainTail = saved;
+    unawaited(
+      saved.then((_) {
+        if (identical(_plainTail, saved)) _plainTail = null;
+      }),
+    );
+    return saved;
   }
 
   /// Applies the live settings, then reports whether they were saved. Failures
@@ -481,44 +585,54 @@ abstract class VoiceOutputSettingsController extends Notifier<CompanionVoiceSett
     if (!ref.mounted) return Future.value(false);
     final before = state;
     final status = _saveFailed;
+    if (before == null) {
+      // A full settings snapshot edited before loading cannot express an
+      // intentional clear of a retained credential. Ask for a loaded retry.
+      return _loaded.then((_) {
+        if (ref.mounted && identical(status, _saveFailed)) status.value = true;
+        return false;
+      });
+    }
     final revision = ++_saveRevision;
-    state = next;
+    void bindingChanged(CompanionVoiceSource binding) {
+      _pendingBindings.add(binding);
+      if (_plainUnknown || _unreadBindings.contains(binding)) _unverifiedBindings.add(binding);
+    }
+
+    if (_plainUnknown || before.openaiBase != next.openaiBase) bindingChanged(CompanionVoiceSource.openai);
+    if (_plainUnknown || before.customUrl != next.customUrl) bindingChanged(CompanionVoiceSource.custom);
+    state = _withBindingStatus(next);
     final changed = <String>{
-      if (before?.openaiKey != next.openaiKey) _openaiKeyKey,
-      if (before?.customHeaders != next.customHeaders) _headersKey,
-      if (!mapEquals(before?.presetKeys, next.presetKeys)) _presetKeysKey,
+      if (before.openaiKey != next.openaiKey) _openaiKeyKey,
+      if (before.customHeaders != next.customHeaders) _headersKey,
+      if (!mapEquals(before.presetKeys, next.presetKeys)) _presetKeysKey,
     };
-    final onChanged = before?.on != next.on;
-    // A slow credential store must not delay ordinary preferences. Each
-    // storage lane orders only its own writes, with independent failure.
+    final onChanged = before.on != next.on;
     bool active() => ref.mounted && identical(status, _saveFailed);
-    Future<bool> plain() async {
+    // Ordinary preferences and fixed-provider keys keep their independent lanes.
+    // A dynamic destination change must persist a non-secret pending marker in
+    // the same record before writing credentials. A restart with that marker
+    // cannot use an unverified binding in either direction of a partial save.
+    final plainSaved = _queuePlain(() async {
+      await _loaded;
       if (!active()) return false;
       _dirtyOn = _dirtyOn || onChanged;
       var ok = true;
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        if (!active()) return false;
-        if (_dirtyOn) {
-          _dirtyOn = !await prefs.setBool(_onKey, next.on);
-          if (_dirtyOn) ok = false;
-        }
-        if (!await prefs.setString(_plainKey, jsonEncode(next.plain()))) ok = false;
-      } on Object {
+      final prefs = await SharedPreferences.getInstance();
+      if (!active()) return false;
+      if (_dirtyOn) {
+        _dirtyOn = !await prefs.setBool(_onKey, next.on);
+        if (_dirtyOn) ok = false;
+      }
+      if (await prefs.setString(_plainKey, _plainRecord(next, _pendingBindings))) {
+        if (active()) _plainUnknown = false;
+      } else {
         ok = false;
       }
       return ok;
-    }
-
-    final preceding = _plainTail;
-    final plainSaved = preceding == null ? plain() : preceding.then((_) => plain());
-    _plainTail = plainSaved;
-    unawaited(
-      plainSaved.then((_) {
-        if (identical(_plainTail, plainSaved)) _plainTail = null;
-      }),
-    );
+    });
     final secretSaved = _secureTail.then((_) async {
+      await _loaded;
       if (!active()) return false;
       _dirtySecrets.addAll(changed);
       var ok = true;
@@ -527,24 +641,104 @@ abstract class VoiceOutputSettingsController extends Notifier<CompanionVoiceSett
         _headersKey: next.customHeaders,
         _presetKeysKey: jsonEncode(next.presetKeys),
       };
-      for (final key in _dirtySecrets.toList()) {
-        if (!ref.mounted || !identical(status, _saveFailed)) return false;
+      final dirty = _dirtySecrets.toList();
+      // Fixed-provider keys do not depend on the direct destinations.
+      if (_pendingBindings.isNotEmpty && dirty.remove(_presetKeysKey)) dirty.insert(0, _presetKeysKey);
+      for (final key in dirty) {
+        if (!active()) return false;
+        final binding = key == _openaiKeyKey
+            ? CompanionVoiceSource.openai
+            : key == _headersKey
+            ? CompanionVoiceSource.custom
+            : null;
+        if (binding != null && _pendingBindings.contains(binding) && !await plainSaved) {
+          ok = false;
+          continue;
+        }
+        if (!active()) return false;
+        // Empty fields reconstructed after interruption are not an instruction
+        // to overwrite retained credentials. Re-entry (or clearing a field
+        // explicitly edited in this session) is required to repair the pair.
+        if (binding != null &&
+            _unverifiedBindings.contains(binding) &&
+            values[key]!.isEmpty &&
+            !(binding == CompanionVoiceSource.openai ? before.openaiKey.isNotEmpty : before.customHeaders.isNotEmpty)) {
+          continue;
+        }
         try {
           await _secure.write(key: key, value: values[key]);
           _dirtySecrets.remove(key);
+          if (binding != null) {
+            _unverifiedBindings.remove(binding);
+            _unreadBindings.remove(binding);
+          }
         } on Object {
           // Kept for this run only. Do not leak credential or transport text.
+          ok = false;
+        }
+      }
+      // A recovered blank field proves nothing about a retained credential.
+      // Retry can acknowledge a genuinely unauthenticated endpoint, but must
+      // not overwrite a nonempty or unreadable retained value.
+      for (final binding in _unverifiedBindings.toList()) {
+        if (!active()) return false;
+        if (!await plainSaved) {
+          ok = false;
+          continue;
+        }
+        if (!active()) return false;
+        final key = binding == CompanionVoiceSource.openai ? _openaiKeyKey : _headersKey;
+        final explicitlyCleared = binding == CompanionVoiceSource.openai
+            ? before.openaiKey.isNotEmpty
+            : before.customHeaders.isNotEmpty;
+        if (values[key]!.isNotEmpty || explicitlyCleared) continue;
+        try {
+          final retained = await _secure.read(key: key);
+          if (!active()) return false;
+          if (retained == null || retained.isEmpty) {
+            _unverifiedBindings.remove(binding);
+            _unreadBindings.remove(binding);
+            _dirtySecrets.remove(key);
+          }
+        } on Object {
           ok = false;
         }
       }
       return ok;
     });
     _secureTail = secretSaved.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return Future.wait([plainSaved, secretSaved]).then((results) {
-      final ok = results.every((result) => result);
-      if (active() && revision == _saveRevision) status.value = !ok;
-      return ok;
-    });
+    return Future.wait([plainSaved, secretSaved]).then(
+      (results) async {
+        var ok = results.every((result) => result);
+        if (ok && active() && revision == _saveRevision && _pendingBindings.isNotEmpty) {
+          final remaining = Set.of(_unverifiedBindings);
+          final cleared = await _queuePlain(() async {
+            if (!active() || revision != _saveRevision) return false;
+            final prefs = await SharedPreferences.getInstance();
+            if (!active() || revision != _saveRevision) return false;
+            return prefs.setString(_plainKey, _plainRecord(next, remaining));
+          });
+          if (cleared && active() && revision == _saveRevision) {
+            _pendingBindings
+              ..clear()
+              ..addAll(remaining);
+            final current = state;
+            if (current != null &&
+                (current.openaiBindingBlocked != _unverifiedBindings.contains(CompanionVoiceSource.openai) ||
+                    current.customBindingBlocked != _unverifiedBindings.contains(CompanionVoiceSource.custom))) {
+              state = _withBindingStatus(current);
+            }
+          }
+          ok = cleared && remaining.isEmpty;
+        }
+        if (active() && revision == _saveRevision) status.value = !ok;
+        return ok;
+      },
+      onError: (Object _, StackTrace _) {
+        if (active() && revision == _saveRevision) status.value = true;
+        return false;
+      },
+    );
   }
 }
 
@@ -603,7 +797,10 @@ Future<CompanionVoiceAudio> fetchCompanionVoice(
   Duration timeout = const Duration(seconds: 20),
   DeepSeekSpeechResolver? deepseek,
 }) async {
-  if (settings.source == CompanionVoiceSource.deepseek) return fetchDeepSeekCompanionVoice(settings, text, deepseek, timeout: timeout);
+  if (settings.bindingBlocked) throw const CompanionVoiceError('not-set-up');
+  if (settings.source == CompanionVoiceSource.deepseek) {
+    return fetchDeepSeekCompanionVoice(settings, text, deepseek, timeout: timeout);
+  }
   if (settings.cloning) {
     final voice = await companionCloneVoice(settings.cloneSample);
     settings = settings.copyWith(presetVoices: {...settings.presetVoices, settings.preset: voice});

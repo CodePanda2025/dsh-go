@@ -253,7 +253,8 @@ class HostedLinksController extends Notifier<HostedLinksState> {
     if (ref.mounted) {
       if (removed) {
         // A local write can fail after reaching storage; discard that stale entry.
-        await _savePlain();
+        // Retry this local cleanup at most once, never the remote operation.
+        if (!await _savePlain() && ref.mounted) await _savePlain();
       } else {
         _put([link, ...state.links.where((old) => old.id != link.id)], error: HostedStorageError.save);
       }
@@ -410,7 +411,10 @@ class HostedLinksController extends Notifier<HostedLinksState> {
       _plainPersisted
         ..clear()
         ..addAll(links.map((link) => link.id));
-      _put(includeStaged(state.links));
+      final current = includeStaged(state.links);
+      // A failed rollback may have added an unsaved link while this snapshot
+      // was in flight. A successful write of older rows cannot clear its warning.
+      _put(current, error: current.any((link) => !_plainPersisted.contains(link.id)) ? HostedStorageError.save : null);
       return true;
     } catch (_) {
       if (ref.mounted) _put(state.links, error: HostedStorageError.save);
