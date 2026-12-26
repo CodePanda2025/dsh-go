@@ -380,4 +380,111 @@ void main() {
     await _until(() => ohPlayer.spoken.isNotEmpty);
     expect(traffic, 0);
   });
+
+  test('retired turns do not release the replacement generation request slot', () async {
+    final enteredOld = Completer<void>();
+    final enteredFresh = Completer<void>();
+    final oldReply = Completer<void>();
+    final freshReply = Completer<void>();
+    final requests = <String>[];
+    final (speaker, player) = await _rig((request) async {
+      final text = _text(request);
+      requests.add(text);
+      if (text == 'old') {
+        enteredOld.complete();
+        await oldReply.future;
+      } else if (text == 'fresh') {
+        enteredFresh.complete();
+        await freshReply.future;
+      }
+      return _clip();
+    });
+    try {
+      // Waiting for a retired preview result synchronizes with its actual
+      // download cleanup, while the fresh HTTP exchange is still held.
+      final retired = speaker.preview(_custom, 'old');
+      await enteredOld.future.timeout(const Duration(seconds: 4));
+      speaker.speak('stale', 'stale');
+      speaker.speak('fresh', 'fresh', flush: true);
+      await enteredFresh.future.timeout(const Duration(seconds: 4));
+      expect(await retired, 'cancelled');
+      // Let the already-cancelled queued turn settle as well.
+      await Future<void>.delayed(Duration.zero);
+      expect(requests, ['old', 'fresh']);
+      speaker.speak('after', 'after');
+      await Future<void>.delayed(Duration.zero);
+      expect(requests, ['old', 'fresh'], reason: 'a retired turn must not clear the live slot');
+      freshReply.complete();
+      await _until(() => player.played.contains('after'));
+      expect(requests, ['old', 'fresh', 'after']);
+      expect(player.played, ['fresh', 'after']);
+      oldReply.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(player.spoken, isEmpty);
+    } finally {
+      speaker.stop();
+      if (!oldReply.isCompleted) oldReply.complete();
+      if (!freshReply.isCompleted) freshReply.complete();
+    }
+  });
+
+  test('padded custom preview text is preserved exactly', () async {
+    final asked = <String>[];
+    final (speaker, player) = await _rig((r) async {
+      asked.add(_text(r));
+      return _clip();
+    });
+    const text = '  Keep this synthetic text.  ';
+    expect(await speaker.preview(_custom, text), isNull);
+    expect(asked, [text]);
+    expect(player.played, hasLength(1));
+  });
+
+  final fieldSettings = _custom.copyWith(customField: 'link');
+  Future<CompanionVoiceAudio> linked(
+    Future<http.Response> Function(http.Request) onGet, {
+    String link = 'https://clip.invalid/sample',
+  }) async {
+    final client = MockClient((request) async {
+      if (request.method == 'GET') return onGet(request);
+      return http.Response(jsonEncode({'link': link}), 200);
+    });
+    try {
+      return await fetchCompanionVoice(fieldSettings, 'synthetic line', client);
+    } finally {
+      client.close();
+    }
+  }
+
+  for (final fail in [
+    (name: 'timeout', error: TimeoutException('fixture only'), detail: 'timeout'),
+    (name: 'argument', error: ArgumentError('fixture only'), detail: 'invalid custom voice response'),
+    (name: 'format', error: const FormatException('fixture only'), detail: 'invalid custom voice response'),
+    (name: 'unexpected', error: StateError('fixture only'), detail: 'custom voice download failed'),
+  ]) {
+    test('linked response classifies ${fail.name} failure with fixed detail', () async {
+      await expectLater(
+        linked((_) async => throw fail.error),
+        throwsA(isA<CompanionVoiceError>().having((e) => e.reason, 'reason', fail.detail)),
+      );
+    });
+  }
+  test('linked response preserves the HTTP error status reason', () async {
+    await expectLater(
+      linked((_) async => http.Response('fixture', 503)),
+      throwsA(isA<CompanionVoiceError>().having((e) => e.reason, 'reason', 'HTTP 503 for the audio link')),
+    );
+  });
+  test('valid HTTP and HTTPS fixtures preserve received header bytes', () async {
+    for (final scheme in ['http', 'https']) {
+      final called = <String>[];
+      final audio = await linked((req) async {
+        called.add(req.url.toString());
+        return _clip();
+      }, link: '$scheme://clip.invalid/sample');
+      expect(called, ['$scheme://clip.invalid/sample']);
+      expect(audio.ext, 'mp3');
+      expect(audio.bytes, _clip().bodyBytes);
+    }
+  });
 }
