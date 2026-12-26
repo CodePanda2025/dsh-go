@@ -152,6 +152,9 @@ OUT=\$(cd "\$H" && "\$NODE" "\$H/host/versions/$hash/bin/dsh-go-agents.js" unins
     if (isManagedHomeConflict(result)) {
       throw const AgentHostException(AgentHostFailure.failed, managedHomeConflict);
     }
+    if (const LineSplitter().convert(result.stderr).contains(_invalidRoot)) {
+      throw const AgentHostException(AgentHostFailure.failed, _invalidRoot);
+    }
     if (!result.stdout.contains('DSHAPP ready')) {
       throw AgentHostException(AgentHostFailure.noShell, result.stderr.trim());
     }
@@ -177,31 +180,130 @@ OUT=\$(cd "\$H" && "\$NODE" "\$H/host/versions/$hash/bin/dsh-go-agents.js" unins
     final transport = await _transport();
     if (transport is! SshExecTransport) throw const AgentHostException(AgentHostFailure.failed);
     final windows = transport is RemotePlatformShell && (transport as RemotePlatformShell).windowsHost;
+    final uploaded = 'DSHAPP uploaded $name';
+    final sizeMismatch = 'DSHAPP upload-size-mismatch $name';
     final channel = await (transport as SshExecTransport).execute(
       windows
           ? windowsReceiveCommand('.dsh-go', name)
-          : loginShell('umask 077; mkdir -p "\$HOME/.dsh-go" && cat > "\$HOME/.dsh-go/$name"'),
+          : loginShell('''
+$_managedRoot
+mkdir -p "\$H" && cat > "\$H/$name" || exit 1
+actual=\$(wc -c < "\$H/$name") || exit 1
+if ! [ "\$actual" -eq ${bytes.length} ]; then
+  printf '\\n%s\\n' ${shQuote(sizeMismatch)} >&2
+  exit 1
+fi
+printf '\\n%s\\n' ${shQuote(uploaded)}
+'''),
     );
-    final drained = Future.wait([channel.stdout.drain<void>(), channel.stderr.drain<void>()]);
-    try {
+    // Login files can read the supplied stdin or mask failures in an EXIT
+    // handler. Require a receipt for this upload, not just the final status.
+    // Do not retain or expose arbitrary login-profile output.
+    final stdoutMarkers = <String>{};
+    final stderrMarkers = <String>{};
+    final drained = Future.wait([
+      windows ? channel.stdout.drain<void>() : _readUploadMarkers(channel.stdout, {uploaded}, stdoutMarkers),
+      windows
+          ? channel.stderr.drain<void>()
+          : _readUploadMarkers(channel.stderr, {sizeMismatch, managedHomeConflict, _invalidRoot}, stderrMarkers),
+    ]);
+    void checkDiagnostics() {
+      if (stderrMarkers.contains(managedHomeConflict)) {
+        throw const AgentHostException(AgentHostFailure.failed, managedHomeConflict);
+      }
+      if (stderrMarkers.contains(_invalidRoot)) {
+        throw const AgentHostException(AgentHostFailure.failed, _invalidRoot);
+      }
+      if (stderrMarkers.contains(sizeMismatch)) {
+        throw const AgentHostException(AgentHostFailure.failed, 'upload: archive byte count mismatch');
+      }
+    }
+
+    Future<void> send() async {
       final data = windows ? windowsReceiveInput(bytes) : bytes;
       for (var i = 0; i < data.length; i += 32 << 10) {
         await channel.write(Uint8List.sublistView(data, i, min(i + (32 << 10), data.length)));
       }
       await channel.endStdin();
-      await Future.wait([channel.done, drained]).timeout(const Duration(minutes: 2));
+    }
+
+    try {
+      if (windows) {
+        // Preserve the native Windows upload path and its existing deadline.
+        await send();
+        await Future.wait([channel.done, drained]).timeout(const Duration(minutes: 2));
+      } else {
+        // A login script may not read stdin at all, stalling a backpressured
+        // write. Use one deadline for sending and receiving its receipt.
+        await Future.wait([send(), channel.done, drained], eagerError: true).timeout(const Duration(minutes: 2));
+      }
+      checkDiagnostics();
       if (channel.exitCode != 0) throw AgentHostException(AgentHostFailure.failed, 'upload: ${channel.exitCode}');
+      if (!windows && !stdoutMarkers.contains(uploaded)) {
+        throw const AgentHostException(AgentHostFailure.failed, 'upload: no completion receipt');
+      }
+    } catch (_) {
+      // An early guard exit can also fail the in-flight SSH write.
+      checkDiagnostics();
+      rethrow;
     } finally {
       unawaited(channel.close().catchError((_) {}));
     }
   }
 
+  /// The markers are ASCII. Ignore long profile lines without buffering them,
+  /// including malformed UTF-8, and recognize CR/LF and split SSH packets.
+  static Future<void> _readUploadMarkers(Stream<Uint8List> stream, Set<String> expected, Set<String> seen) async {
+    final limit = expected.map((marker) => marker.length).reduce(max);
+    final line = <int>[];
+    var tooLong = false;
+    void finishLine() {
+      if (!tooLong) {
+        final marker = String.fromCharCodes(line);
+        if (expected.contains(marker)) seen.add(marker);
+      }
+      line.clear();
+      tooLong = false;
+    }
+
+    await for (final chunk in stream) {
+      for (final byte in chunk) {
+        if (byte == 10 || byte == 13) {
+          finishLine();
+        } else if (!tooLong) {
+          if (line.length < limit) {
+            line.add(byte);
+          } else {
+            tooLong = true;
+          }
+        }
+      }
+    }
+    // All control lines include a terminator; EOF alone is not a receipt.
+  }
+
   /// `$H`, where everything of it is: Node for Windows goes by USERPROFILE, not Git Bash's HOME,
   /// and Git Bash leaves a `/c/…` argument as it is when there is a quote in it.
-  static const _prelude = r'''
+  static const _invalidRoot = 'DSHAPP managed-root-invalid: cannot determine Agent Host directory.';
+  static const _managedRoot =
+      r'''
 umask 077
-H="$HOME/.dsh-go"
-if [ -n "$USERPROFILE" ] && command -v cygpath >/dev/null 2>&1; then H="$(cygpath -m "$USERPROFILE")/.dsh-go"; fi
+dshapp_invalid_root() { printf '\n%s\n' '''
+      "'$_invalidRoot'"
+      r''' >&2; exit 1; }
+if [ -n "${USERPROFILE-}" ] && command -v cygpath >/dev/null 2>&1; then
+  H=$(cygpath -m "$USERPROFILE" 2>/dev/null) || dshapp_invalid_root
+  case "$H" in /*|[A-Za-z]:/*) ;; *) dshapp_invalid_root;; esac
+else
+  H="${HOME-}"
+  case "$H" in /*) ;; *) dshapp_invalid_root;; esac
+fi
+H="$H/.dsh-go"
+''';
+
+  static const _prelude =
+      _managedRoot +
+      r'''
 fail() { printf '%s\n' "$OUT" | sed 's/^/DSHAPP log /'; printf 'DSHAPP failed\n'; exit 1; }
 printf 'DSHAPP ready\n'
 ''';

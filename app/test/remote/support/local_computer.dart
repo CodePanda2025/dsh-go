@@ -24,12 +24,14 @@ String? missingForAgentHost() {
 
 /// This machine as a computer behind SSH, with a home folder of its own.
 class LocalComputer implements SshTransport, SshExecTransport {
-  LocalComputer(this.home, {this.path});
+  LocalComputer(this.home, {this.path, this.accountShell = '/bin/sh', this.extraEnvironment = const {}});
 
   final Directory home;
 
   /// Replaces PATH (a computer without Node).
   final String? path;
+  final String accountShell;
+  final Map<String, String> extraEnvironment;
   int scripts = 0;
 
   /// Its files, once nothing holds them any more.
@@ -47,9 +49,10 @@ class LocalComputer implements SshTransport, SshExecTransport {
   Map<String, String> get _environment => {
     'HOME': home.path.replaceAll(r'\', '/'),
     if (Platform.isWindows) 'USERPROFILE': home.path,
-    'SHELL': '/bin/sh',
+    'SHELL': accountShell,
     'DSH_HOME': '${home.path}/no-dsh',
     'PATH': ?path,
+    ...extraEnvironment,
   };
 
   @override

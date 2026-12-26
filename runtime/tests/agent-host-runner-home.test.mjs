@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -46,13 +46,44 @@ writeFileSync(${JSON.stringify(output)}, JSON.stringify({ home: homedir(), cwd: 
   const context = join(program, 'runner-home.json');
   // A later installer invocation with an explicit program root must not
   // quietly repoint the existing login identity.
-  await run(process.execPath, ['--input-type=module', '-e',
+  const reinstall = async (installEnv) => run(process.execPath, ['--input-type=module', '-e',
     `import { install } from ${JSON.stringify(install)}; await install({ id: 'synthetic' }); `],
-  { env: { ...env, HOME: scheduler, DSH_GO_HOST_HOME: program } });
-  assert.deepEqual(JSON.parse(readFileSync(context, 'utf8')), { home });
+  { env: installEnv, cwd: root });
+  const valid = JSON.stringify({ home }, null, 2) + '\n';
+  writeFileSync(context, valid);
+  await reinstall({ ...env, HOME: scheduler, DSH_GO_HOST_HOME: program });
+  assert.equal(readFileSync(context, 'utf8'), valid);
   assert.deepEqual(await launch(), { home, cwd: home, program, args: ['serve'] });
+  for (const corrupt of ['{', 'null', '[]', '{}', '{"home":42}', '{"home":"relative"}']) {
+    writeFileSync(context, corrupt);
+    await assert.rejects(launch());
+    // A custom program root may belong to a different login home. A corrupt
+    // record cannot prove that the reinstalling account's HOME is that home.
+    const state = readFileSync(join(program, 'state.json'), 'utf8');
+    await assert.rejects(reinstall({ ...env, HOME: scheduler, DSH_GO_HOST_HOME: program }),
+      /cannot recover invalid installed runner home/);
+    assert.equal(readFileSync(context, 'utf8'), corrupt);
+    assert.equal(readFileSync(join(program, 'state.json'), 'utf8'), state);
+    await assert.rejects(launch());
+    // The default program directory is derived from this login home. Here
+    // installation can restore the missing identity without guessing it.
+    await reinstall(env);
+    assert.deepEqual(JSON.parse(readFileSync(context, 'utf8')), { home });
+    assert.deepEqual(await launch(), { home, cwd: home, program, args: ['serve'] });
+  }
+  // A default-looking path can still be a link to another home's program.
+  const schedulerRoot = join(scheduler, '.dsh-go');
+  mkdirSync(schedulerRoot, { recursive: true });
+  symlinkSync(program, join(schedulerRoot, 'host'), 'dir');
   writeFileSync(context, '{}');
-  await assert.rejects(launch(), /invalid installed runner home/);
+  await assert.rejects(reinstall({ ...env, HOME: scheduler }), /cannot recover invalid installed runner home/);
+  assert.equal(readFileSync(context, 'utf8'), '{}');
+  await reinstall(env);
+  assert.deepEqual(await launch(), { home, cwd: home, program, args: ['serve'] });
   rmSync(context);
+  // A fresh or legacy install must not produce metadata its own runner rejects.
+  await assert.rejects(reinstall({ ...env, HOME: 'relative-login', DSH_GO_HOST_HOME: program }),
+    /cannot record a non-absolute runner home/);
+  assert.equal(existsSync(context), false);
   assert.deepEqual(await launch(), { home: scheduler, cwd: scheduler, program: null, args: ['serve'] });
 });

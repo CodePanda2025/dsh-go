@@ -2,9 +2,9 @@
 // by side under ~/.dsh-go/host, named by what is in them, and which one to run.
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { callHost, claimInstall, findHost } from '../instance.js';
@@ -77,6 +77,27 @@ async function refreshAutostartBounded(script) {
 }
 
 async function publish(id, dataRoot) {
+  const context = join(PROGRAM_ROOT, 'runner-home.json');
+  let homeToRecord;
+  if (process.platform !== 'win32') {
+    const saved = await readFile(context, 'utf8').catch(absent);
+    let recordedHome;
+    if (saved !== false) {
+      try { recordedHome = JSON.parse(saved)?.home; } catch { /* malformed record */ }
+    }
+    if (typeof recordedHome !== 'string' || !isAbsolute(recordedHome)) {
+      const home = homedir();
+      // The runner requires an absolute identity; never publish a record it cannot read.
+      if (!isAbsolute(home)) throw new Error('cannot record a non-absolute runner home');
+      // A corrupt record at a custom root cannot establish which login home
+      // owns its data. Only the default root identifies it unambiguously.
+      if (saved !== false && (PROGRAM_ROOT !== join(home, '.dsh-go', 'host') ||
+        await realpath(PROGRAM_ROOT) !== join(await realpath(home), '.dsh-go', 'host'))) {
+        throw new Error('cannot recover invalid installed runner home for a custom or redirected program directory');
+      }
+      homeToRecord = home;
+    }
+  }
   const hash = await contentHash(), state = await readInstalled(), target = join(versions, hash);
   const present = name => stat(join(target, name)).then(info => info.isFile(), absent);
   if (!await present('bin/dsh-go-agents.js') || !await present('lib/server.js') || !await present('package.json')) {
@@ -91,11 +112,8 @@ async function publish(id, dataRoot) {
   // Login managers need not inherit the environment that installed this Unix
   // host. Record only its home identity, not the user's login environment;
   // keep it outside state.json (which is returned through the host API).
-  if (process.platform !== 'win32') {
-    const context = join(PROGRAM_ROOT, 'runner-home.json');
-    if (await readFile(context, 'utf8').catch(absent) === false) {
-      await replace(context, JSON.stringify({ home: homedir() }));
-    }
+  if (homeToRecord !== undefined) {
+    await replace(context, JSON.stringify({ home: homeToRecord }));
   }
   const runner = await readFile(new URL('./run.mjs', import.meta.url), 'utf8');
   if (await readFile(RUNNER, 'utf8').catch(absent) !== runner) await replace(RUNNER, runner);

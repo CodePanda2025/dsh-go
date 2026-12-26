@@ -40,8 +40,11 @@ String redactRemoteTokens(String text) => text.replaceAll(RegExp(r'token=[^\s&#]
 const managedHomeConflict =
     'DSHAPP managed-home-conflict: login profile changed HOME; existing managed state must be reconciled before reconnecting.';
 
+// This is a reserved control line: a login profile's EXIT handler can
+// change the final status even though the guard has already refused the body.
+// Match the entire diagnostic, not arbitrary profile text containing it.
 bool isManagedHomeConflict(RemoteExecResult result) =>
-    result.exitCode == 65 && const LineSplitter().convert(result.stderr).contains(managedHomeConflict);
+    const LineSplitter().convert(result.stderr).contains(managedHomeConflict);
 
 /// Single-quotes [value] for POSIX sh.
 String shQuote(String value) => "'${value.replaceAll("'", r"'\''")}'";
@@ -71,17 +74,17 @@ String _wireWord(String value) {
 /// with sh. In particular a bash login profile is not necessarily dash code.
 /// Keep stdin available for uploads, and leave profile exit handlers intact.
 String loginShell(String script) {
-  const launch = r'''case "${SHELL-}" in
+  const launch = r'''DSHAPP_ACCOUNT_HOME=${HOME-}
+export DSHAPP_ACCOUNT_HOME
+case "${SHELL-}" in
   /*/bash|/*/zsh|/*/fish|/*/ksh)
     if [ -f "$SHELL" ] && [ -x "$SHELL" ]; then
       DSHAPP_POSIX_SH=$(command -v sh) || exit 127
       case "$DSHAPP_POSIX_SH" in /*) ;; *) DSHAPP_POSIX_SH="$PWD/$DSHAPP_POSIX_SH";; esac
-      DSHAPP_ACCOUNT_HOME=${HOME-}
-      export DSHAPP_POSIX_SH DSHAPP_ACCOUNT_HOME
+      export DSHAPP_POSIX_SH
       exec "$SHELL" -lc '"$DSHAPP_POSIX_SH" -c '"$1"
     fi ;;
 esac
-unset DSHAPP_ACCOUNT_HOME
 exec sh -c "exec sh -lc $1"''';
   // One shell word, already quoted for either login path. The fallback
   // runs the original login sh with the original body, not a child of it.
@@ -93,7 +96,7 @@ if [ -n "${DSHAPP_ACCOUNT_HOME-}" ] && [ "${HOME-}" != "$DSHAPP_ACCOUNT_HOME" ];
   if [ -z "$oldPhysical" ] || [ "$oldPhysical" != "$newPhysical" ]; then
     for managed in "$DSHAPP_ACCOUNT_HOME/.dsh-app-remote" "$DSHAPP_ACCOUNT_HOME/.dsh-go/host" "$DSHAPP_ACCOUNT_HOME/.dsh-go/agents"; do
       if [ -e "$managed" ] || [ -L "$managed" ]; then
-        printf '%s\n' '''
+        printf '\n%s\n' '''
       "'$managedHomeConflict'"
       r''' >&2
         exit 65

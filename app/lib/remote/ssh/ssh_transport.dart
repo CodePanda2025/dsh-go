@@ -381,9 +381,20 @@ class DartSshTransport implements SshTransport, RemoteBootstrapShell, RemotePlat
         completed.completeError(error, stack);
         return;
       }
+      // A guard may already have refused the body even if the login EXIT
+      // handler never finishes. Only a complete control line is evidence;
+      // an unfinished diagnostic must not turn an ordinary timeout into a
+      // conflict. Do not reveal profile output or invent an exit status.
+      final stderrText = err.text();
+      final lastLineEnd = stderrText.lastIndexOf('\n');
+      if (lastLineEnd >= 0 &&
+          isManagedHomeConflict(RemoteExecResult(null, '', stderrText.substring(0, lastLineEnd + 1)))) {
+        completed.complete(const RemoteExecResult(null, '', managedHomeConflict));
+        return;
+      }
       final timeoutError = error is TimeoutException;
       final stdout = _bootstrapDiagnostic(out.text());
-      final stderr = _bootstrapDiagnostic(err.text());
+      final stderr = _bootstrapDiagnostic(stderrText);
       completed.completeError(
         HostLinkError(
           HostLinkErrorKind.unreachable,
