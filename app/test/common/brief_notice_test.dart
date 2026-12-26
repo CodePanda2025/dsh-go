@@ -70,6 +70,12 @@ Future<({String text, Duration? shown, Duration total})> _measure(
   return (text: text, shown: down == null ? null : down - up!, total: elapsed);
 }
 
+// Match a constructor token, not messenger methods such as hideCurrentSnackBar.
+bool _hasExplicitNoticePersistence(String source, int actionOffset) {
+  final start = source.lastIndexOf(RegExp(r'\bSnackBar\('), actionOffset);
+  return start >= 0 && source.substring(start, actionOffset).contains('persist:');
+}
+
 void main() {
   test('a short confirmation gets the brief duration; longer text a little more, capped', () {
     expect(briefNoticeDuration('已复制'), kBriefNoticeDuration);
@@ -195,6 +201,20 @@ void main() {
     expect(refused.shown!, lessThanOrEqualTo(const Duration(seconds: 4) + _step * 2));
   });
 
+  test('notice persistence scanner distinguishes constructor tokens from messenger method names', () {
+    const declared = '''SnackBar(persist: true, content: Notice());
+void close() => messenger.hideCurrentSnackBar();
+Widget action() => SnackBarAction(label: 'action', onPressed: () {});''';
+    const missing = '''SnackBar(persist: true, content: Text('old'));
+void close() => messenger.hideCurrentSnackBar();
+SnackBar(content: Text('new'), action: SnackBarAction(label: 'action', onPressed: () {}));''';
+    const methodOnly = '''messenger.showSnackBar(notice);
+Widget action() => SnackBarAction(label: 'action', onPressed: () {});''';
+    expect(_hasExplicitNoticePersistence(declared, declared.indexOf('SnackBarAction(')), isTrue);
+    expect(_hasExplicitNoticePersistence(missing, missing.indexOf('SnackBarAction(')), isFalse);
+    expect(_hasExplicitNoticePersistence(methodOnly, methodOnly.indexOf('SnackBarAction(')), isFalse);
+  });
+
   test('every notice with a button says whether it stays (persist)', () {
     final missing = <String>[];
     for (final file in Directory('lib').listSync(recursive: true).whereType<File>()) {
@@ -202,8 +222,7 @@ void main() {
       if (!path.endsWith('.dart')) continue;
       final src = file.readAsStringSync();
       for (final m in 'SnackBarAction('.allMatches(src)) {
-        final start = src.lastIndexOf(RegExp(r'SnackBar\('), m.start);
-        if (start >= 0 && src.substring(start, m.start).contains('persist:')) continue;
+        if (_hasExplicitNoticePersistence(src, m.start)) continue;
         missing.add('$path:${'\n'.allMatches(src.substring(0, m.start)).length + 1}');
       }
     }

@@ -154,6 +154,86 @@ void main() {
     expect(find.text('next notice'), findsOneWidget);
   }, variant: phones);
 
+
+  for (final accessibleOnReturn in [false, true]) {
+    testWidgets('covered low-balance notice restarts its policy on route return (accessible: $accessibleOnReturn)', (tester) async {
+      final dispatcher = tester.platformDispatcher;
+      dispatcher.accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(accessibleNavigation: false);
+      addTearDown(dispatcher.clearAccessibilityFeaturesTestValue);
+      await _openEntry(tester, settings: false);
+      final context = tester.element(find.byType(LowBalanceBanner));
+      final messenger = ScaffoldMessenger.of(context);
+      final navigator = Navigator.of(context);
+      final balance = ProviderScope.containerOf(context, listen: false);
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+      expect(find.text('本次打开不再提醒余额'), findsOneWidget);
+      messenger.showSnackBar(const SnackBar(content: Text('queued successor'), persist: true));
+      await tester.pump(const Duration(milliseconds: 600));
+
+      // An opaque route with no Scaffold really covers the existing notice;
+      // it cannot display the shared messenger's SnackBar itself. Zero route
+      // transition time makes the 1.5-second current-route deadline measurable.
+      unawaited(navigator.push<void>(
+        PageRouteBuilder<void>(
+          pageBuilder: (context, animation, secondaryAnimation) =>
+              const Material(child: Center(child: Text('covering route'))),
+          transitionDuration: Duration.zero,
+          reverseTransitionDuration: Duration.zero,
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.text('covering route').hitTestable(), findsOneWidget);
+      expect(find.text('本次打开不再提醒余额').hitTestable(), findsNothing);
+      if (accessibleOnReturn) {
+        dispatcher.accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(accessibleNavigation: true);
+        await tester.pump();
+      }
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      expect(find.text('covering route').hitTestable(), findsOneWidget);
+
+      navigator.pop();
+      await tester.pumpAndSettle();
+      expect(find.text('本次打开不再提醒余额').hitTestable(), findsOneWidget);
+      expect(find.text('queued successor'), findsNothing);
+      if (accessibleOnReturn) {
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pumpAndSettle();
+        expect(find.text('本次打开不再提醒余额').hitTestable(), findsOneWidget);
+        await tester.tap(find.byTooltip('关闭').hitTestable());
+      } else {
+        await tester.pump(const Duration(milliseconds: 1250));
+        expect(find.text('本次打开不再提醒余额').hitTestable(), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('本次打开不再提醒余额'), findsNothing);
+      expect(find.text('queued successor').hitTestable(), findsOneWidget);
+      await tester.pump(const Duration(seconds: 3));
+      expect(find.text('queued successor').hitTestable(), findsOneWidget);
+      expect(balance.read(balanceProvider).threshold, defaultLowBalanceThreshold);
+      expect(tester.takeException(), isNull);
+    }, variant: phones);
+  }
+
+  testWidgets('ordinary deadline starts after entrance and preserves the full visible interval', (tester) async {
+    await _openEntry(tester, settings: false);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    final bar = find.byType(SnackBar);
+    final animation = tester.widget<SnackBar>(bar).animation!;
+    expect(animation.status, AnimationStatus.completed);
+    await tester.pump(const Duration(milliseconds: 1300));
+    // A fading/sliding notice remains findable during reverse animation;
+    // measure its actual completed state instead of mere widget presence.
+    expect(animation.status, AnimationStatus.completed);
+    expect(find.text('本次打开不再提醒余额').hitTestable(), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pumpAndSettle();
+    expect(bar, findsNothing);
+  }, variant: phones);
+
   for (final settings in [true, false]) {
     final entry = settings ? 'balance sheet' : 'low-balance banner';
     for (final outcome in ['false', 'exception', 'success']) {

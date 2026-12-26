@@ -27,6 +27,8 @@ Future<ProviderContainer> open(
   bool accessible = false,
   bool keyboard = false,
   bool ohos = false,
+  Brightness brightness = Brightness.light,
+  Color? closeIconColor,
 }) async {
   SharedPreferences.setMockInitialValues({});
   tester.view.devicePixelRatio = 2;
@@ -43,23 +45,30 @@ Future<ProviderContainer> open(
   addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
   final container = ProviderContainer(overrides: [balanceProvider.overrideWith(_Balance.new)]);
   addTearDown(container.dispose);
+  final theme = testTheme(brightness);
+  final home = Scaffold(
+    body: Column(
+      children: [
+        const Expanded(child: SizedBox()),
+        const LowBalanceBanner(),
+        if (keyboard) const SizedBox(height: 44, child: TextField()),
+      ],
+    ),
+  );
   await tester.pumpWidget(
     UncontrolledProviderScope(
       container: container,
       child: MaterialApp(
-        theme: testTheme(Brightness.light).copyWith(platform: ohos ? themePlatformFor('ohos') : null),
+        theme: theme.copyWith(platform: ohos ? themePlatformFor('ohos') : null),
         locale: locale,
         supportedLocales: L10n.supportedLocales,
         localizationsDelegates: L10n.localizationsDelegates,
-        home: Scaffold(
-          body: Column(
-            children: [
-              const Expanded(child: SizedBox()),
-              const LowBalanceBanner(),
-              if (keyboard) const SizedBox(height: 44, child: TextField()),
-            ],
-          ),
-        ),
+        home: closeIconColor == null
+            ? home
+            : SnackBarTheme(
+                data: theme.snackBarTheme.copyWith(closeIconColor: closeIconColor),
+                child: home,
+              ),
       ),
     ),
   );
@@ -129,6 +138,68 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+  for (final brightness in Brightness.values) {
+    testWidgets('accessible close icon has snackbar contrast in $brightness', (tester) async {
+      final c = await open(
+        tester,
+        locale: const Locale('ru'),
+        logicalSize: const Size(320, 568),
+        scale: 2,
+        accessible: true,
+        brightness: brightness,
+      );
+      await tester.pump(const Duration(seconds: 8));
+      final bar = find.byType(SnackBar);
+      final close = find.descendant(of: bar, matching: find.byIcon(Icons.close));
+      expect(close.hitTestable(), findsOneWidget);
+      final context = tester.element(close);
+      final foreground = tester.widget<Icon>(close).color ?? IconTheme.of(context).color!;
+      // Ignore transparent button ink surfaces; use the closest painted Material.
+      Color? paintedBackground;
+      context.visitAncestorElements((ancestor) {
+        final widget = ancestor.widget;
+        final color = widget is Material ? widget.color : null;
+        if (color == null || color.a == 0) return true;
+        paintedBackground = color;
+        return false;
+      });
+      expect(paintedBackground, isNotNull);
+      final background = paintedBackground!;
+      expect(background, SnackBarTheme.of(context).backgroundColor);
+      final foregroundLuminance = foreground.computeLuminance();
+      final backgroundLuminance = background.computeLuminance();
+      final contrast = foregroundLuminance > backgroundLuminance
+          ? (foregroundLuminance + 0.05) / (backgroundLuminance + 0.05)
+          : (backgroundLuminance + 0.05) / (foregroundLuminance + 0.05);
+      expect(contrast, greaterThanOrEqualTo(3.0), reason: 'visible close icon: $foreground on $background');
+      expect(foreground, Theme.of(context).colorScheme.onInverseSurface);
+      await tester.tap(close);
+      await tester.pumpAndSettle();
+      expect(bar, findsNothing);
+      expect(c.read(balanceProvider).threshold, defaultLowBalanceThreshold);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('accessible close icon honors an explicit snackbar theme color', (tester) async {
+    const color = Color(0xFFFFF4D0);
+    await open(
+      tester,
+      locale: const Locale('en'),
+      logicalSize: const Size(390, 844),
+      scale: 1,
+      accessible: true,
+      closeIconColor: color,
+    );
+    final close = find.descendant(of: find.byType(SnackBar), matching: find.byIcon(Icons.close));
+    expect(close.hitTestable(), findsOneWidget);
+    final foreground = tester.widget<Icon>(close).color ?? IconTheme.of(tester.element(close)).color!;
+    expect(foreground, color);
+    await tester.tap(close);
+    await tester.pumpAndSettle();
+    expect(find.byType(SnackBar), findsNothing);
+  });
+
   testWidgets('Russian narrow accessible action can be used after its ordinary deadline', (tester) async {
     final c = await open(
       tester,

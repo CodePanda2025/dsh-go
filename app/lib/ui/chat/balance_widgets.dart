@@ -492,6 +492,7 @@ class _BalanceNoticeState extends State<_BalanceNotice> {
           IconButton(
             tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
             icon: const Icon(Icons.close),
+            color: SnackBarTheme.of(context).closeIconColor ?? Theme.of(context).colorScheme.onInverseSurface,
             onPressed: () => ScaffoldMessenger.of(context).hideCurrentSnackBar(reason: SnackBarClosedReason.dismiss),
           ),
       ],
