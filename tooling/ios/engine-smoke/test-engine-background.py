@@ -74,7 +74,7 @@ fixture = r'''
         }
         Thread.sleep(forTimeInterval: 0.01)
       }
-      throw NSError(domain: "background-fixture", code: 1)
+      fatalError("No ACK for \(name): \(queue.sync { lifecycle.status() })")
     }
     try phase("background-idle") { lifecycle.runtime(baseUrl: CommandLine.arguments[1], token: "synthetic") }
     try phase("pip") { lifecycle.observe(pictureInPicture: true) }
@@ -111,7 +111,10 @@ fixture = r'''
       lifecycle.observe(foreground: true)
       lifecycle.runtime(baseUrl: CommandLine.arguments[2], token: "synthetic")
     }
-    precondition(lost.wait(timeout: .now() + 5) == .success, "missing listener must trigger recovery")
+    // Allow both 4s URLSession attempts and the 1s retry delay even on a busy runner.
+    guard lost.wait(timeout: .now() + 12) == .success else {
+      fatalError("Missing listener did not trigger recovery: \(queue.sync { lifecycle.status() })")
+    }
     queue.sync { lifecycle.runtime(baseUrl: nil, token: nil) }
   }
 }
@@ -132,7 +135,7 @@ try:
             refused.bind(('127.0.0.1', 0))  # Reserve a port without listening.
             run = subprocess.run([str(executable), f'http://127.0.0.1:{server.server_port}',
                                   f'http://127.0.0.1:{refused.getsockname()[1]}'],
-                                 check=True, text=True, capture_output=True, timeout=60)
+                                 check=True, text=True, stdout=subprocess.PIPE, timeout=60)
     assert server.slow_posts == 2
     seen = [json.loads(line) for line in run.stdout.splitlines()]
     assert len(seen) == 26, 'all source transitions must be acknowledged'
