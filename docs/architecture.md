@@ -260,6 +260,7 @@ OpenAI 官方登录（`openai-siwc`）由 `app/assets/engine/auth/siwc/provider.
    - 界面文案：`app/lib/l10n/parts/`（`*_{zh,en,ja,ru,es,ko}.arb` 同步）→ `python3 app/tool/l10n_merge.py`（校验 `--check`）
    - 用户指南：`docs/guide/`（含 `docs/guide/harmony/`）→ `python3 app/tool/guide_sync.py`（校验 `--check`）
    - 回放查看器：`site/share/` → `python3 app/tool/make_replay_viewer.py`（校验 `--check`）
+   - 外部 Agent 后端包：固定 dsh-TUI 源码及已记录的源码补丁 → `node runtime/lib/vendor-agent-backends.mjs --tui <checkout>`，同时更新 agent-host/bridge 的 bundle 和清单；`--check` 核对实际生成字节、摘要和来源（见 [源码补丁与生成说明](../runtime/lib/vendor-agent-backends-patches/README.md)）。
    - 插件 SDK（按序）：`node sdk/plugin-kit/scripts/gen-types.mjs` → `sync-bridge.mjs` → `sync-messages.mjs` → `gen-parity.mjs` → `gen-controls-parity.mjs` → `sync-skill.mjs`（`(cd sdk/plugin-kit && npm test)` 统一防过期）
 4. **三端平台分支与运行时边界**：
    - `androidSystemFeaturesProvider`（`app/lib/state/android_features.dart`）在 iOS 与鸿蒙上均为 `false`；仅鸿蒙分支须判断 `operatingSystemProvider == 'ohos'`，iOS 共用安卓设置项用 `SettingSpot.iosToo`。

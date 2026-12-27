@@ -3,6 +3,11 @@
   "source": "https://github.com/ccch1mneyyy/dsh-TUI",
   "version": "0.21.2",
   "commit": "fefdbe9c4cb0f621e82a9ca26359c7c3082472c5",
+  "sourcePatch": {
+    "base": "fefdbe9c4cb0f621e82a9ca26359c7c3082472c5",
+    "path": "runtime/lib/vendor-agent-backends-patches/acp-catalog-4367.patch",
+    "sha256": "db9f32d0ae62762c1a4a8cd96164bf1bee6c376e748ebe5c942f6016bfa41b36"
+  },
   "files": {
     "agent-backends.mjs": {
       "bytes": 1227182,

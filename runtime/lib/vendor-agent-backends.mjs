@@ -19,6 +19,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const OUTS = ['runtime/agent-host', 'runtime/bridge/dsh-go-bridge'].map(dir => join(ROOT, dir, 'lib/vendor/agent-backends'));
 const BUNDLE = 'agent-backends.mjs';
+// This pinned upstream revision needs the reviewed ACP catalog source delta.
+// A clean checkout of the revision must not silently regenerate the old code.
+const CATALOG_BASE = 'fefdbe9c4cb0f621e82a9ca26359c7c3082472c5';
+const CATALOG_PATCH = 'runtime/lib/vendor-agent-backends-patches/acp-catalog-4367.patch';
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 const args = process.argv.slice(2);
 const tuiAt = args.indexOf('--tui');
@@ -29,10 +34,27 @@ if (tuiAt < 0 || !args[tuiAt + 1]) {
 const tui = resolve(args[tuiAt + 1]);
 const check = args.includes('--check');
 
-const git = (...argv) => execFileSync('git', ['-C', tui, ...argv], { encoding: 'utf8' }).trim();
+const gitBytes = (...argv) => execFileSync('git', ['-C', tui, ...argv], { maxBuffer: 16 * 1024 * 1024 });
+const git = (...argv) => gitBytes(...argv).toString('utf8').trim();
 const commit = git('rev-parse', 'HEAD');
 const dirty = git('status', '--porcelain', '--', 'src') !== '';
 const version = JSON.parse(readFileSync(join(tui, 'package.json'), 'utf8')).version;
+
+let sourcePatch;
+if (commit === CATALOG_BASE) {
+  const expected = readFileSync(join(ROOT, CATALOG_PATCH));
+  const actual = gitBytes(
+    'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--full-index',
+    '--binary', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/',
+    '--unified=3', '--inter-hunk-context=0', '--diff-algorithm=myers', '--no-indent-heuristic', 'HEAD', '--', 'src',
+  );
+  const untracked = gitBytes('ls-files', '--others', '-z', '--', 'src');
+  if (!actual.equals(expected) || untracked.length !== 0) {
+    console.error(`dsh-TUI ${commit} requires exactly ${CATALOG_PATCH} and no untracked src files. Apply the recorded source patch to a disposable checkout (see its README); this generator does not edit the TUI checkout.`);
+    process.exit(1);
+  }
+  sourcePatch = { base: commit, path: CATALOG_PATCH, sha256: sha256(expected) };
+}
 
 const esbuild = await import(pathToFileURL(createRequire(join(tui, 'package.json')).resolve('esbuild')).href);
 const result = await esbuild.build({
@@ -62,20 +84,38 @@ const manifest = {
   source: 'https://github.com/ccch1mneyyy/dsh-TUI',
   version,
   commit,
-  files: { [BUNDLE]: { bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') } },
+  ...(sourcePatch === undefined ? {} : { sourcePatch }),
+  files: { [BUNDLE]: { bytes: bytes.length, sha256: sha256(bytes) } },
 };
 
 if (check) {
   for (const out of OUTS) {
-    const current = JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8'));
-    if (current.files[BUNDLE].sha256 !== manifest.files[BUNDLE].sha256) {
-      console.error(`${out}: agent-backends bundle is stale (vendored ${current.commit.slice(0, 9)}, checkout ${commit.slice(0, 9)})`);
+    let current, currentBytes;
+    try {
+      current = JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8'));
+      currentBytes = readFileSync(join(out, BUNDLE));
+    } catch {
+      console.error(`${out}: agent-backends bundle or manifest is unreadable; regenerate from the recorded source`);
+      process.exit(1);
+    }
+    const recorded = current?.files?.[BUNDLE];
+    const patchMatches = sourcePatch === undefined
+      ? current?.sourcePatch === undefined
+      : current?.sourcePatch?.base === sourcePatch.base &&
+        current.sourcePatch.path === sourcePatch.path &&
+        current.sourcePatch.sha256 === sourcePatch.sha256;
+    if (current?.scope !== manifest.scope || current?.source !== manifest.source ||
+        current?.version !== version || current?.commit !== commit || !patchMatches ||
+        recorded?.bytes !== bytes.length || recorded?.sha256 !== manifest.files[BUNDLE].sha256 ||
+        !currentBytes.equals(bytes)) {
+      console.error(`${out}: agent-backends bundle or manifest is stale (checkout ${commit.slice(0, 9)})`);
       process.exit(1);
     }
   }
   console.log('agent-backends bundle is current');
 } else {
-  if (dirty) console.warn('warning: the dsh-TUI checkout has uncommitted changes under src/');
+  if (sourcePatch) console.log(`using recorded dsh-TUI source patch ${sourcePatch.path} (${sourcePatch.sha256.slice(0, 12)})`);
+  else if (dirty) console.warn('warning: the dsh-TUI checkout has uncommitted changes under src/');
   for (const out of OUTS) {
     mkdirSync(out, { recursive: true });
     writeFileSync(join(out, BUNDLE), bytes);

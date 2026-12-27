@@ -1,0 +1,103 @@
+diff --git a/src/backends/acp/catalog.ts b/src/backends/acp/catalog.ts
+index 917d340238d03e5778be661778f21683ba48a61d..e2e6eb3f7849053d06fae80129d9664a0e12a454 100644
+--- a/src/backends/acp/catalog.ts
++++ b/src/backends/acp/catalog.ts
+@@ -5,7 +5,30 @@ import type { SessionSummary } from '../../agent/index.js'
+ import { ACP_PROTOCOL_VERSION, type AcpInitializeResult } from './protocol.js'
+ import { AcpConnection, AcpRpcError, type AcpLaunch } from './rpc.js'
+ 
+-const QUERY_TIMEOUT_MS = 10_000
++// A slow handshake must not consume the time for listing. Keep the worst case
++// bounded, including all pages together; callers may have their own deadline.
++const CATALOG_TIMEOUT_MS = { initialize: 15_000, list: 25_000 } as const
++
++async function inCatalogPhase<T>(
++  phase: keyof typeof CATALOG_TIMEOUT_MS,
++  run: (signal: AbortSignal) => Promise<T>,
++): Promise<T> {
++  const controller = new AbortController()
++  let timer: ReturnType<typeof setTimeout> | undefined
++  try {
++    const expired = new Promise<never>((_, reject) => {
++      timer = setTimeout(() => {
++        const error = new Error(`ACP session discovery timed out during ${phase}`)
++        controller.abort(error)
++        reject(error)
++      }, CATALOG_TIMEOUT_MS[phase])
++    })
++    return await Promise.race([run(controller.signal), expired])
++  } finally {
++    clearTimeout(timer)
++    controller.abort()
++  }
++}
+ 
+ /** Negotiation and current session connections for one executable version. */
+ export interface AcpDiscovery {
+@@ -25,7 +48,7 @@ const advertised = (value: unknown): boolean => typeof value === 'object' && val
+ export const supportsAcpList = (init: AcpInitializeResult): boolean => advertised(init.agentCapabilities?.sessionCapabilities?.list)
+ export const supportsAcpResume = (init: AcpInitializeResult): boolean => advertised(init.agentCapabilities?.sessionCapabilities?.resume)
+ 
+-/** The deadline covers every page; only a process created here is closed here. */
++/** The listing deadline covers every page; only a process created here is closed here. */
+ export async function withAcpAgent<T>(
+   launch: AcpLaunch,
+   host: BackendHost,
+@@ -41,35 +64,30 @@ export async function withAcpAgent<T>(
+     },
+     exit() {},
+   })
+-  let timer: ReturnType<typeof setTimeout> | undefined
+-  let active = true
+-  const controller = new AbortController()
+   try {
+-    return await Promise.race([
+-      (async () => {
+-        const init = borrowed?.init ?? await connection.request<AcpInitializeResult>('initialize', {
+-          protocolVersion: ACP_PROTOCOL_VERSION,
+-          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+-          clientInfo: { name: 'dsh-agent-backends', version: host.appVersion ?? '0' },
+-        }, undefined, undefined, controller.signal)
+-        if (!active) throw new Error('ACP session discovery timed out')
+-        if (init.protocolVersion !== ACP_PROTOCOL_VERSION) throw new Error(`Unsupported ACP protocol version: ${init.protocolVersion}`)
+-        return use(connection, init, controller.signal)
+-      })(),
+-      new Promise<never>((_, reject) => {
+-        timer = setTimeout(() => {
+-          active = false
+-          const error = new Error('ACP session discovery timed out')
+-          controller.abort(error)
+-          reject(error)
+-        }, QUERY_TIMEOUT_MS)
+-      }),
+-    ])
++    // An already initialized connection has no handshake phase.
++    const init = borrowed?.init ?? await inCatalogPhase('initialize', signal =>
++      connection.request<AcpInitializeResult>('initialize', {
++        protocolVersion: ACP_PROTOCOL_VERSION,
++        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
++        clientInfo: { name: 'dsh-agent-backends', version: host.appVersion ?? '0' },
++      }, undefined, undefined, signal),
++    )
++    if (init.protocolVersion !== ACP_PROTOCOL_VERSION) throw new Error(`Unsupported ACP protocol version: ${init.protocolVersion}`)
++    return await inCatalogPhase('list', signal => use(connection, init, signal))
+   } finally {
+-    active = false
+-    clearTimeout(timer)
+-    controller.abort()
+-    if (borrowed === undefined) await connection.close()
++    if (borrowed === undefined) {
++      try {
++        await connection.close()
++      } catch (error) {
++        const message = error instanceof Error ? error.message : String(error)
++        try {
++          host.debug(`ACP temporary catalog cleanup failed (${message})`)
++        } catch {
++          // A diagnostic failure must not replace the catalog result.
++        }
++      }
++    }
+   }
+ }
+ 

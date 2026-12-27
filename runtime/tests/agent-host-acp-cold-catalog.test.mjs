@@ -10,6 +10,7 @@ import { test } from 'node:test';
 
 const peer = `
 const { createInterface } = require('node:readline');
+const listDelay = Number(process.argv[2] ?? '10600');
 createInterface({ input: process.stdin }).on('line', line => {
   const { method, id, params } = JSON.parse(line);
   if (id == null) return;
@@ -17,11 +18,12 @@ createInterface({ input: process.stdin }).on('line', line => {
   const result = init
     ? { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { list: {} } } }
     : { sessions: [{ sessionId: 'cold-session', cwd: params.cwd || process.cwd(), title: 'Cold session', updatedAt: '2026-12-22T00:00:00Z' }] };
-  setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n'), init ? 6500 : 10600);
+  setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n'), init ? 6500 : listDelay);
 });`;
 
 for (const [name, base] of [['host', '../agent-host/'], ['bridge', '../bridge/dsh-go-bridge/']]) {
-  test(`${name}: a cold ACP catalog completes after 6.5s initialize plus 10.6s list via HTTP`, { timeout: 45_000 }, async t => {
+  const listDelay = name === 'host' ? 16200 : 10600;
+  test(`${name}: a cold ACP catalog completes after 6.5s initialize plus ${listDelay / 1000}s list via HTTP`, { timeout: 45_000 }, async t => {
     const [{ AgentHub }, { createAgentRoutes }, vendor] = await Promise.all(
       ['lib/agents/hub.js', 'lib/agents/routes.js', 'lib/vendor/agent-backends/agent-backends.mjs']
         .map(p => import(new URL(base + p, import.meta.url))),
@@ -47,7 +49,7 @@ for (const [name, base] of [['host', '../agent-host/'], ['bridge', '../bridge/ds
     const stub = id => ({ id, descriptor: { label: id }, detect: async () => ({ installed: false }) });
     hub = new AgentHub({ dataRoot: join(root, 'state'), load: async () => ({
       ...vendor, codexBackend: stub('codex'), claudeBackend: stub('claude'),
-      ACP_PRESETS: [{ key: 'cold-fixture', label: 'Offline fixture', command: process.execPath, args: [file] }],
+      ACP_PRESETS: [{ key: 'cold-fixture', label: 'Offline fixture', command: process.execPath, args: [file, String(listDelay)] }],
     }) });
     assert.equal((await hub.list()).find(r => r.id === 'acp:cold-fixture')?.resumable, true);
     routes = createAgentRoutes({ getHub: () => hub, send: (res, status, value) => {
