@@ -4,6 +4,7 @@
 Exercises actual host messages/acknowledgements, not a second boolean model.
 Does not start PiP, a phone task, or a real user engine.
 """
+import errno
 import json
 from pathlib import Path
 import socket
@@ -113,6 +114,14 @@ fixture = r'''
     }
     // Allow both 4s URLSession attempts and the 1s retry delay even on a busy runner.
     guard lost.wait(timeout: .now() + 12) == .success else {
+      let probe = DispatchSemaphore(value: 0)
+      URLSession.shared.dataTask(with: URL(string: CommandLine.arguments[2])!) { _, _, error in
+        if let error = error as NSError? {
+          FileHandle.standardError.write(Data("Loopback probe: \(error)\n".utf8))
+        }
+        probe.signal()
+      }.resume()
+      _ = probe.wait(timeout: .now() + 5)
       fatalError("Missing listener did not trigger recovery: \(queue.sync { lifecycle.status() })")
     }
     queue.sync { lifecycle.runtime(baseUrl: nil, token: nil) }
@@ -132,10 +141,16 @@ try:
         swift.write_text('import Foundation\n' + production + fixture)
         subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-parse-as-library', str(swift), '-o', str(executable)], check=True)
         with socket.socket() as refused:
-            refused.bind(('127.0.0.1', 0))  # Reserve a port without listening.
-            run = subprocess.run([str(executable), f'http://127.0.0.1:{server.server_port}',
-                                  f'http://127.0.0.1:{refused.getsockname()[1]}'],
-                                 check=True, text=True, stdout=subprocess.PIPE, timeout=60)
+            refused.bind(('127.0.0.1', 0))
+            refused.listen()
+            endpoint = refused.getsockname()
+        # A bound socket can still own the port. Exercise a listener that actually closed.
+        with socket.socket() as probe:
+            probe.settimeout(2)
+            assert probe.connect_ex(endpoint) == errno.ECONNREFUSED
+        run = subprocess.run([str(executable), f'http://127.0.0.1:{server.server_port}',
+                              f'http://127.0.0.1:{endpoint[1]}'],
+                             check=True, text=True, stdout=subprocess.PIPE, timeout=60)
     assert server.slow_posts == 2
     seen = [json.loads(line) for line in run.stdout.splitlines()]
     assert len(seen) == 26, 'all source transitions must be acknowledged'

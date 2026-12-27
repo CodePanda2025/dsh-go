@@ -445,8 +445,16 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
   }
 
   private static func transportFailure(_ error: Error?) -> String {
-    (error as? URLError)?.code == .cannotConnectToHost
-      ? "ios_lifecycle_cannot_connect" : "ios_lifecycle_unavailable"
+    // URLSession may wrap the refusal in a more general transport error.
+    guard let failure = error as NSError? else { return "ios_lifecycle_unavailable" }
+    let cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError
+    for reason in [failure, cause].compactMap({ $0 }) {
+      if (reason.domain == NSURLErrorDomain && reason.code == NSURLErrorCannotConnectToHost)
+        || (reason.domain == NSPOSIXErrorDomain && reason.code == Int(ECONNREFUSED)) {
+        return "ios_lifecycle_cannot_connect"
+      }
+    }
+    return "ios_lifecycle_unavailable"
   }
 
   private func authenticate(origin: String, token: String, current: @escaping () -> Bool, done: @escaping (String?) -> Void) {
