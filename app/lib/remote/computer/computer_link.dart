@@ -167,6 +167,7 @@ class ComputerLink implements HostLink {
     'unknown' => HostLinkError(HostLinkErrorKind.authFailed, appL10n.computerErrUnknown(_label)),
     'version' => HostLinkError(HostLinkErrorKind.other, appL10n.computerErrVersion(_label)),
     'relay-auth' => HostLinkError(HostLinkErrorKind.authFailed, appL10n.computerErrRelayAuth(_label)),
+    'relay-settings-pending' => HostLinkError(HostLinkErrorKind.other, appL10n.desktopRelaySaveFailed),
     'busy' => HostLinkError(
       HostLinkErrorKind.unavailable,
       appL10n.computerErrRelayBusy(_label),

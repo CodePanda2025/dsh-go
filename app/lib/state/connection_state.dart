@@ -234,7 +234,11 @@ final computerRoadProvider = Provider.autoDispose.family<ComputerRoad?, HostRef>
     final place = ref.watch(thisHostPlaceProvider);
     if (place != null) road = LoopbackRoad(place);
   } else {
-    final (key, _) = ref.watch(computersProvider.select((s) => (s.byId(host.id)?.key, s.relayRevision(host.id))));
+    final (key, _, _) = ref.watch(computersProvider.select((s) => (
+      s.byId(host.id)?.key,
+      s.relayRevision(host.id),
+      s.byId(host.id)?.relayBindingPending,
+    )));
     if (key != null) {
       final computers = ref.read(computersProvider.notifier);
       road = GatewayRoad(

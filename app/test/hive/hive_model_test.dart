@@ -284,6 +284,14 @@ Future<void> _waitFor(bool Function() check, {Duration timeout = const Duration(
   }
 }
 
+Future<void> _waitForPositive(bool Function() check, String reason) async {
+  final stop = DateTime.now().add(const Duration(seconds: 5));
+  while (!check() && DateTime.now().isBefore(stop)) {
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+  }
+  expect(check(), isTrue, reason: reason);
+}
+
 void main() {
   setUpAll(loadTestFonts);
 
@@ -822,7 +830,10 @@ void main() {
     // Unpairing one visited computer withdraws just that bridge; adding it to
     // the saved list again is not permission to dial it in the background.
     computers.setComputers(const [second]);
-    await waitForStep('unpair first', () => closes.contains(first.id) && !visible(phoneWatch).contains('pc1'));
+    await waitForStep(
+      'unpair first',
+      () => closes.contains(first.id) && !visible(phoneWatch).contains('pc1') && !visible(pc2Watch).contains('pc1'),
+    );
     expect(visible(phoneWatch), {'pc2'});
     expect(visible(pc2Watch), {'phone'});
     computers.setComputers(const [first, second]);
@@ -930,6 +941,62 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 150));
     expect(opens, [first.id, ...List.filled(8, second.id)]);
     expect(closes, [second.id, first.id, ...List.filled(7, second.id)]);
+  });
+
+  test('pending paired relay binding revokes only an existing inactive Hive lease until explicit selection', () async {
+    SharedPreferences.setMockInitialValues({});
+    debugDesktop = false;
+    final phone = await _HiveWsServer.start('fixture-pending-phone');
+    final pc = await _HiveWsServer.start('fixture-pending-pc');
+    addTearDown(() async {
+      await phone.close();
+      await pc.close();
+    });
+    phone.publishHere(id: 'phone', name: 'Phone', phone: true, agents: const []);
+    pc.publishHere(id: 'pc', name: 'PC', agents: const []);
+    final localClient = phone.client();
+    addTearDown(localClient.close);
+    final raw = {
+      'name': 'Synthetic PC',
+      'key': base64UrlEncode(List<int>.filled(32, 0)).replaceAll('=', ''),
+      'relay': 'https://fixture.invalid/relay',
+    };
+    final healthy = PairedComputer.fromJson(raw)!;
+    final pending = PairedComputer.fromJson({...raw, 'relayBindingPending': true})!;
+    final host = HostRef.computer(healthy.id);
+    final settings = _FixedSettings(true);
+    final active = _FixedActiveHost(HostRef.local);
+    final computers = _FixedComputers([healthy]);
+    final opens = <String>[], closes = <String>[];
+    final container = ProviderContainer(
+      overrides: [
+        settingsProvider.overrideWith(() => settings),
+        activeHostProvider.overrideWith(() => active),
+        localConnectionProvider.overrideWith(() => _FixedLocal(HostConnection(client: localClient, isLocal: true))),
+        computersProvider.overrideWith(() => computers),
+        hostLinkProvider(host).overrideWithValue(null),
+        remoteConnectionProvider(host).overrideWith(() => _TrackedHiveRemote(host, pc, opens, closes)),
+      ],
+    );
+    addTearDown(container.dispose);
+    final sub = container.listen(hiveAcrossBridgeProvider, (_, _) {});
+    addTearDown(sub.close);
+    active.select(host);
+    await _waitFor(() => opens.length == 1 && phone.node.reaches(pc.node.id));
+    active.select(HostRef.local);
+    await _waitFor(() => container.read(activeConnectionProvider).value?.isLocal == true);
+    expect(closes, isEmpty);
+    expect(phone.node.reaches(pc.node.id), isTrue);
+    // A pending marker alone, with the same public key and revision, must revoke the inactive lease.
+    computers.setComputers([pending]);
+    await _waitFor(() => closes.length == 1 && !phone.node.reaches(pc.node.id));
+    expect(opens, [healthy.id]);
+    // Confirmed configuration without selecting the host does not restore the old lease.
+    computers.setComputers([healthy]);
+    await container.pump();
+    expect(opens, [healthy.id]);
+    active.select(host);
+    await _waitFor(() => opens.length == 2 && phone.node.reaches(pc.node.id));
   });
 
   test('mobile hiveAcrossBridgeProvider keeps local + paired computer HiveNode bridge alive without HivePage open', () async {
@@ -1385,5 +1452,230 @@ void main() {
     c2.dispose();
     gate.complete(gwConn);
     await Future<void>.delayed(const Duration(milliseconds: 50));
+  });
+
+  test('an eligible already-active relay still bridges the ordinary local mesh', () async {
+    SharedPreferences.setMockInitialValues({});
+    final previousDesktop = debugDesktop;
+    debugDesktop = false;
+    addTearDown(() => debugDesktop = previousDesktop);
+    final phone = await _HiveWsServer.start('fixture-relay-phone');
+    final relay = await _HiveWsServer.start('fixture-relay');
+    addTearDown(() async {
+      await phone.close();
+      await relay.close();
+    });
+    phone.publishHere(
+      id: 'fixture-phone',
+      name: 'Fixture phone',
+      phone: true,
+      agents: const [
+        {'id': 'fixture-a', 'label': 'Fixture A'},
+      ],
+    );
+    relay.publishHere(
+      id: 'fixture-relay',
+      name: 'Fixture relay',
+      agents: const [
+        {'id': 'fixture-b', 'label': 'Fixture B'},
+      ],
+    );
+    final localClient = phone.client();
+    final remoteClient = relay.client();
+    final observerClient = relay.client();
+    final observer = HiveWatch(observerClient.openAgentChannel());
+    addTearDown(() async {
+      await observer.dispose();
+      await observerClient.close();
+      await localClient.close();
+      await remoteClient.close();
+    });
+    expect(await observer.start(), isTrue);
+    const host = HostRef.relay('fixture-relay');
+    final settings = _FixedSettings(true);
+    final container = ProviderContainer(
+      overrides: [
+        settingsProvider.overrideWith(() => settings),
+        activeHostProvider.overrideWith(() => _FixedActiveHost(host)),
+        computersProvider.overrideWith(() => _FixedComputers(const [])),
+        activeConnectionProvider.overrideWithValue(
+          AsyncData(
+            HostConnection(
+              client: remoteClient,
+              name: 'Fixture relay',
+              isLocal: false,
+              kind: HostKind.relay,
+              hostId: host.id,
+            ),
+          ),
+        ),
+        localConnectionProvider.overrideWith(() => _FixedLocal(HostConnection(client: localClient, isLocal: true))),
+      ],
+    );
+    addTearDown(container.dispose);
+    final sub = container.listen(hiveAcrossBridgeProvider, (_, _) {});
+    addTearDown(sub.close);
+    await _waitForPositive(
+      () => observer.view.neighbours.any((n) => n.id == 'fixture-phone'),
+      'legitimate active relay receives the local view',
+    );
+    expect(relay.node.reaches(phone.node.id), isTrue);
+    settings.setAcross(false);
+    await _waitForPositive(() => observer.view.neighbours.isEmpty, 'explicit disabling withdraws the local view');
+    expect(relay.node.reaches(phone.node.id), isFalse);
+  });
+
+  test('an explicitly enabled already-active SSH fixture still bridges the ordinary local mesh', () async {
+    SharedPreferences.setMockInitialValues({});
+    final previousDesktop = debugDesktop;
+    debugDesktop = false;
+    addTearDown(() => debugDesktop = previousDesktop);
+    final phone = await _HiveWsServer.start('fixture-ssh-phone');
+    final ssh = await _HiveWsServer.start('fixture-ssh');
+    addTearDown(() async {
+      await phone.close();
+      await ssh.close();
+    });
+    phone.publishHere(
+      id: 'fixture-phone',
+      name: 'Fixture phone',
+      phone: true,
+      agents: const [
+        {'id': 'fixture-a', 'label': 'Fixture A'},
+      ],
+    );
+    ssh.publishHere(
+      id: 'fixture-ssh',
+      name: 'Fixture SSH',
+      agents: const [
+        {'id': 'fixture-b', 'label': 'Fixture B'},
+      ],
+    );
+    final localClient = phone.client();
+    final remoteClient = ssh.client();
+    final observerClient = ssh.client();
+    final observer = HiveWatch(observerClient.openAgentChannel());
+    addTearDown(() async {
+      await observer.dispose();
+      await observerClient.close();
+      await localClient.close();
+      await remoteClient.close();
+    });
+    expect(await observer.start(), isTrue);
+    const host = HostRef.ssh('fixture-ssh');
+    final settings = _FixedSettings(true);
+    final container = ProviderContainer(
+      overrides: [
+        settingsProvider.overrideWith(() => settings),
+        activeHostProvider.overrideWith(() => _FixedActiveHost(host)),
+        computersProvider.overrideWith(() => _FixedComputers(const [])),
+        hostsProvider.overrideWith(
+          () => _FixedHosts(const [
+            SshHostConfig(
+              id: 'fixture-ssh',
+              name: 'Fixture SSH',
+              host: 'fixture.invalid',
+              user: 'fixture',
+              joinHive: true,
+            ),
+          ]),
+        ),
+        activeConnectionProvider.overrideWithValue(
+          AsyncData(
+            HostConnection(
+              client: remoteClient,
+              name: 'Fixture SSH',
+              isLocal: false,
+              kind: HostKind.ssh,
+              hostId: host.id,
+            ),
+          ),
+        ),
+        localConnectionProvider.overrideWith(() => _FixedLocal(HostConnection(client: localClient, isLocal: true))),
+      ],
+    );
+    addTearDown(container.dispose);
+    final sub = container.listen(hiveAcrossBridgeProvider, (_, _) {});
+    addTearDown(sub.close);
+    await _waitForPositive(
+      () => observer.view.neighbours.any((n) => n.id == 'fixture-phone'),
+      'legitimate active eligible SSH receives the local view',
+    );
+    expect(ssh.node.reaches(phone.node.id), isTrue);
+    settings.setAcross(false);
+    await _waitForPositive(() => observer.view.neighbours.isEmpty, 'explicit disabling withdraws the local view');
+    expect(ssh.node.reaches(phone.node.id), isFalse);
+  });
+
+  test('an already-ready exact paired link remains available through the immediate local switch', () async {
+    SharedPreferences.setMockInitialValues({});
+    final previousDesktop = debugDesktop;
+    debugDesktop = false;
+    addTearDown(() => debugDesktop = previousDesktop);
+    final phone = await _HiveWsServer.start('fixture-immediate-phone');
+    final pc = await _HiveWsServer.start('fixture-immediate-pc');
+    addTearDown(() async {
+      await phone.close();
+      await pc.close();
+    });
+    phone.publishHere(id: 'fixture-immediate-phone', name: 'Fixture phone', phone: true, agents: const []);
+    pc.publishHere(id: 'fixture-immediate-pc', name: 'Fixture PC', agents: const []);
+    final localClient = phone.client();
+    final remoteClient = pc.client();
+    final observerClient = pc.client();
+    final observer = HiveWatch(observerClient.openAgentChannel());
+    addTearDown(() async {
+      await observer.dispose();
+      await observerClient.close();
+      await localClient.close();
+      await remoteClient.close();
+    });
+    expect(await observer.start(), isTrue);
+    const host = HostRef.computer('fixture-ready-pair');
+    const paired = PairedComputer(id: 'fixture-ready-pair', name: 'Fixture PC', key: 'fixture-only-marker');
+    final connection = HostConnection(
+      client: remoteClient,
+      name: 'Fixture PC',
+      isLocal: false,
+      kind: HostKind.computer,
+      hostId: host.id,
+    );
+    final active = _FixedActiveHost(host);
+    final settings = _FixedSettings(true);
+    final container = ProviderContainer(
+      overrides: [
+        settingsProvider.overrideWith(() => settings),
+        activeHostProvider.overrideWith(() => active),
+        activeConnectionProvider.overrideWithValue(AsyncData(connection)),
+        computersProvider.overrideWith(() => _FixedComputers(const [paired])),
+        hostLinkProvider(host).overrideWithValue(null),
+        hostLinkStatusProvider(host).overrideWith((_) => const Stream<HostLinkStatus>.empty()),
+        remoteConnectionProvider(host).overrideWith(() => _FixedRemote(host, connection)),
+        localConnectionProvider.overrideWith(() => _FixedLocal(HostConnection(client: localClient, isLocal: true))),
+      ],
+    );
+    addTearDown(container.dispose);
+    // The exact remote has already succeeded before the Hive consumer starts;
+    // this temporary listener stands for the selected chat's existing observer.
+    final chat = container.listen(remoteConnectionProvider(host), (_, _) {});
+    var chatClosed = false;
+    addTearDown(() {
+      if (!chatClosed) chat.close();
+    });
+    final ready = await container.read(remoteConnectionProvider(host).future);
+    expect(identical(ready?.client, remoteClient), isTrue);
+    final shell = container.listen(hiveAcrossBridgeProvider, (_, _) {});
+    addTearDown(shell.close);
+    // No artificial wait/reselection/re-observation between acquiring the
+    // successful lease and returning chat to the phone.
+    container.read(hiveAcrossBridgeProvider);
+    active.select(HostRef.local);
+    chat.close();
+    chatClosed = true;
+    await _waitForPositive(
+      () => pc.node.reaches(phone.node.id) && observer.view.neighbours.any((n) => n.id == 'fixture-immediate-phone'),
+      'already-ready link remains visible after immediate local switch',
+    );
+    expect(pc.node.reaches(phone.node.id), isTrue);
   });
 }

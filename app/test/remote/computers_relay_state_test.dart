@@ -437,4 +437,58 @@ void main() {
       }, _RealHttpOverrides());
     });
   });
+
+  test('pending local relay binding is a terminal local failure before any gateway dial', () async {
+    final key = X25519KeyPair.generate().publicKeyBase64Url;
+    final id = gatewayKeyHash(key);
+    final host = HostRef.computer(id);
+    SharedPreferences.setMockInitialValues({
+      ComputersController.prefsKey: jsonEncode([
+        {
+          'name': 'Synthetic pending PC',
+          'key': key,
+          'addresses': <String>[],
+          'relay': 'https://fixture.invalid/relay',
+          'relayBindingPending': true,
+        },
+      ]),
+    });
+    final secrets = MemorySecretStore({ComputersController.relayTokenKey(id): 'fixture-marker'});
+    var factoryCalls = 0;
+    var dialCalls = 0;
+    final container = ProviderContainer(
+      retry: (_, _) => null,
+      overrides: [
+        secretStoreProvider.overrideWithValue(secrets),
+        networkKicksProvider.overrideWithValue(const Stream.empty()),
+        gatewayDeviceProvider.overrideWithValue((name: 'Phone', platform: 'android')),
+        gatewayDialerFactoryProvider.overrideWithValue((identity, device) {
+          factoryCalls++;
+          return _RecordingDialer(
+            identity: identity,
+            name: device.name,
+            platform: device.platform,
+            onDial: (target, pair) async {
+              dialCalls++;
+              throw const GatewayException('unknown', 'fixture dial must not run');
+            },
+          );
+        }),
+      ],
+    );
+    addTearDown(container.dispose);
+    await container.read(computersProvider.notifier).ready;
+    final sub = container.listen(remoteConnectionProvider(host), (_, _) {});
+    addTearDown(sub.close);
+    await expectLater(
+      container.read(remoteConnectionProvider(host).future),
+      throwsA(
+        isA<HostLinkError>()
+            .having((e) => e.kind, 'local error kind', HostLinkErrorKind.other)
+            .having((e) => e.retryable, 'not automatically retried', isFalse),
+      ),
+    );
+    expect(factoryCalls, 0);
+    expect(dialCalls, 0);
+  });
 }

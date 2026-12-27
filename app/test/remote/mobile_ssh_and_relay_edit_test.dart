@@ -252,4 +252,104 @@ void main() {
     expect(container.read(computersProvider).byId(computerId)!.relay, isNull);
     expect(tester.takeException(), isNull);
   });
+
+  for (final variant in [
+    (hasRelay: true, clear: false),
+    (hasRelay: true, clear: true),
+    (hasRelay: false, clear: true),
+  ]) {
+    final explicitlyClear = variant.clear;
+    testWidgets(
+      'pending paired relay edit warns and requires explicit repair (relay=${variant.hasRelay}, clear=$explicitlyClear)',
+      (tester) async {
+        usePhoneSurface(tester);
+        final key = X25519KeyPair.generate().publicKeyBase64Url;
+        final id = gatewayKeyHash(key);
+        final computer = PairedComputer(
+          id: id,
+          name: '合成测试电脑',
+          key: key,
+          relay: variant.hasRelay ? 'https://fixture.invalid/relay' : null,
+        );
+        SharedPreferences.setMockInitialValues({
+          ComputersController.prefsKey: jsonEncode([
+            {...computer.toJson(), 'relayBindingPending': true},
+          ]),
+        });
+        final slot = ComputersController.relayTokenKey(id);
+        final secrets = MemorySecretStore({slot: 'fixture-retained-marker'});
+        await tester.pumpWidget(
+          goldenApp(
+            brightness: Brightness.light,
+            overrides: [
+              secretStoreProvider.overrideWithValue(secrets),
+              relayBackendProvider.overrideWithValue(FakeRelayBackend()),
+              gatewayDialerFactoryProvider.overrideWithValue((_, _) => throw StateError('fixture must stay local')),
+              networkKicksProvider.overrideWithValue(const Stream.empty()),
+              hostLinkStatusProvider.overrideWith((ref, host) => Stream.value(HostLinkStatus.idle)),
+              localRuntimeProvider.overrideWith(
+                () => FakeRuntime(const LocalRuntimeState(loaded: true, status: runningStatus)),
+              ),
+            ],
+            home: const RemoteScreen(),
+          ),
+        );
+        await _frames(tester);
+        final container = ProviderScope.containerOf(tester.element(find.byType(RemoteScreen)));
+        final row = find.byKey(ValueKey('computer-$id'));
+        final warning = find.byKey(const ValueKey('computer-edit-relay-binding-warning'));
+        final tokenField = find.byKey(const ValueKey('computer-edit-relay-token'));
+        final clear = find.byKey(const ValueKey('computer-edit-relay-token-clear'));
+        final save = find.byKey(const ValueKey('computer-edit-save'));
+        expect(tester.widget<SettingsTile>(row).subtitle, '没能保存中继配置，请稍后再试');
+        await Scrollable.ensureVisible(tester.element(row), alignment: 0.5);
+        await _frames(tester, 4);
+        await tester.tap(find.descendant(of: row, matching: find.byType(IconButton)));
+        await _frames(tester);
+        expect(warning, findsOneWidget);
+        expect(clear, findsOneWidget);
+        expect(tester.widget<TextField>(tokenField).controller!.text, isEmpty);
+        if (!variant.hasRelay) {
+          await tester.enterText(find.byKey(const ValueKey('computer-edit-name')), '合成重命名');
+          await tester.tap(save);
+          await _frames(tester);
+          expect(find.byType(AlertDialog), findsNothing);
+          expect(container.read(computersProvider).byId(id)!.name, '合成重命名');
+          expect(container.read(computersProvider).byId(id)!.toJson()['relayBindingPending'], isTrue);
+          expect(await secrets.read(slot), 'fixture-retained-marker');
+          expect(tester.widget<SettingsTile>(row).subtitle, '没能保存中继配置，请稍后再试');
+          await Scrollable.ensureVisible(tester.element(row), alignment: 0.5);
+          await _frames(tester, 4);
+          await tester.tap(find.descendant(of: row, matching: find.byType(IconButton)));
+          await _frames(tester);
+        }
+        await tester.tap(save);
+        await _frames(tester, 4);
+        expect(find.byType(AlertDialog), findsOneWidget);
+        expect(tester.widget<TextField>(tokenField).decoration?.errorText, isNotNull);
+        expect(await secrets.read(slot), 'fixture-retained-marker');
+        expect(container.read(computersProvider).byId(id)!.toJson()['relayBindingPending'], isTrue);
+        if (explicitlyClear) {
+          await tester.ensureVisible(clear);
+          await tester.tap(clear);
+        } else {
+          await tester.ensureVisible(tokenField);
+          await tester.enterText(tokenField, 'fixture-explicit-marker');
+        }
+        await _frames(tester, 4);
+        await tester.tap(save);
+        await _frames(tester);
+        expect(find.byType(AlertDialog), findsNothing);
+        final repaired = container.read(computersProvider).byId(id)!;
+        expect(repaired.relay, computer.relay);
+        expect(repaired.toJson().containsKey('relayBindingPending'), isFalse);
+        expect(await secrets.read(slot), explicitlyClear ? isNull : 'fixture-explicit-marker');
+        expect(tester.widget<SettingsTile>(row).subtitle, isNot('没能保存中继配置，请稍后再试'));
+        final raw = (await SharedPreferences.getInstance()).getString(ComputersController.prefsKey)!;
+        expect(raw, isNot(contains('fixture-retained-marker')));
+        expect(raw, isNot(contains('fixture-explicit-marker')));
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 }

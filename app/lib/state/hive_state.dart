@@ -87,7 +87,7 @@ typedef _PairedHiveIdentity = ({String key, int relayRevision});
 
 _PairedHiveIdentity? _pairedHiveIdentity(ComputersState computers, HostRef host) {
   final computer = computers.byId(host.id);
-  return computer == null ? null : (key: computer.key, relayRevision: computers.relayRevision(host.id));
+  return computer == null || computer.relayBindingPending ? null : (key: computer.key, relayRevision: computers.relayRevision(host.id));
 }
 
 DshClient? _pairedHiveClient(HostRef host, HostConnection? connection) {

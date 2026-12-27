@@ -656,7 +656,9 @@ class _ComputersSection extends ConsumerWidget {
                 icon: hostKindIcon(HostKind.computer),
                 tinted: false,
                 title: computer.name,
-                subtitle: unifiedComputerSubtitle(computer, matchingRelay: matchedRelay, l10n: l10n),
+                subtitle: computer.relayBindingPending
+                    ? l10n.desktopRelaySaveFailed
+                    : unifiedComputerSubtitle(computer, matchingRelay: matchedRelay, l10n: l10n),
                 onTap: () => onUse(host),
                 value: view == null ? null : _HostState(view),
                 trailing: _EdgeIconButton(
@@ -715,13 +717,15 @@ Future<void> _editComputer(BuildContext context, WidgetRef ref, PairedComputer c
     if (nextName.isNotEmpty && nextName != computer.name) {
       await computers.rename(computer.id, nextName);
     }
-    await computers.updateRelay(
-      computer.id,
-      relay: result.relay,
-      clearRelay: result.clearRelay,
-      relayToken: result.relayToken,
-      clearToken: result.clearToken,
-    );
+    if (!result.metadataOnly) {
+      await computers.updateRelay(
+        computer.id,
+        relay: result.relay,
+        clearRelay: result.clearRelay,
+        relayToken: result.relayToken,
+        clearToken: result.clearToken,
+      );
+    }
   } on Object {
     if (context.mounted) {
       messenger
@@ -738,6 +742,7 @@ class _EditComputerResult {
     this.clearRelay = false,
     this.relayToken,
     this.clearToken = false,
+    this.metadataOnly = false,
   }) : remove = false;
 
   const _EditComputerResult.remove()
@@ -746,7 +751,8 @@ class _EditComputerResult {
       relay = null,
       clearRelay = false,
       relayToken = null,
-      clearToken = false;
+      clearToken = false,
+      metadataOnly = false;
 
   final bool remove;
   final String name;
@@ -754,6 +760,7 @@ class _EditComputerResult {
   final bool clearRelay;
   final String? relayToken;
   final bool clearToken;
+  final bool metadataOnly;
 }
 
 class _EditComputerDialog extends StatefulWidget {
@@ -773,6 +780,7 @@ class _EditComputerDialogState extends State<_EditComputerDialog> {
   bool _obscureToken = true;
   bool _clearToken = false;
   String? _urlError;
+  String? _tokenError;
 
   @override
   void dispose() {
@@ -794,12 +802,26 @@ class _EditComputerDialogState extends State<_EditComputerDialog> {
       }
     }
     final rawToken = _token.text.trim();
+    final clearsExistingRelay = normalized == null && widget.computer.relay != null;
+    final explicitlyRepairs = clearsExistingRelay || _clearToken || (normalized != null && rawToken.isNotEmpty);
+    if (widget.computer.relayBindingPending && !explicitlyRepairs) {
+      final name = _name.text.trim();
+      if (normalized == widget.computer.relay && rawToken.isEmpty && name.isNotEmpty && name != widget.computer.name) {
+        // A name-only edit must neither reject ordinary metadata nor consent to credential recovery.
+        Navigator.pop(context, _EditComputerResult.save(name: name, metadataOnly: true));
+        return;
+      }
+      setState(() => _tokenError = normalized == null
+          ? context.l10n.desktopRelayTokenClear
+          : context.l10n.computerPairRelayTokenHint);
+      return;
+    }
     Navigator.pop(
       context,
       _EditComputerResult.save(
         name: _name.text,
         relay: normalized,
-        clearRelay: normalized == null,
+        clearRelay: clearsExistingRelay,
         relayToken: rawToken.isNotEmpty ? rawToken : null,
         clearToken: _clearToken && rawToken.isEmpty,
       ),
@@ -818,6 +840,14 @@ class _EditComputerDialogState extends State<_EditComputerDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (widget.computer.relayBindingPending) ...[
+                Text(
+                  l10n.desktopRelaySaveFailed,
+                  key: const ValueKey('computer-edit-relay-binding-warning'),
+                  style: TextStyle(color: colors.danger),
+                ),
+                const SizedBox(height: 12),
+              ],
               TextField(
                 key: const ValueKey('computer-edit-name'),
                 controller: _name,
@@ -853,16 +883,25 @@ class _EditComputerDialogState extends State<_EditComputerDialog> {
                 autocorrect: false,
                 enableSuggestions: false,
                 onChanged: (value) {
-                  if (value.isNotEmpty && _clearToken) setState(() => _clearToken = false);
+                  if ((value.isNotEmpty && _clearToken) || _tokenError != null) {
+                    setState(() {
+                      if (value.isNotEmpty) _clearToken = false;
+                      _tokenError = null;
+                    });
+                  }
                 },
                 onSubmitted: (_) => _save(),
                 decoration: InputDecoration(
                   labelText: l10n.computerRelayTokenLabel,
                   hintText: _clearToken
                       ? l10n.desktopRelayTokenWillClear
+                      : widget.computer.relayBindingPending
+                      ? l10n.computerPairRelayTokenHint
                       : widget.hasToken
                       ? l10n.desktopRelayTokenKeepHint
                       : l10n.desktopRelayTokenHint,
+                  errorText: _tokenError,
+                  errorMaxLines: 2,
                   suffixIcon: IconButton(
                     tooltip: _obscureToken ? l10n.remoteShow : l10n.commonHide,
                     icon: Icon(_obscureToken ? AppIcons.showSecret : AppIcons.hideSecret, size: 18),
@@ -870,7 +909,7 @@ class _EditComputerDialogState extends State<_EditComputerDialog> {
                   ),
                 ),
               ),
-              if (widget.hasToken && !_clearToken) ...[
+              if ((widget.hasToken || widget.computer.relayBindingPending) && !_clearToken) ...[
                 const SizedBox(height: 4),
                 Align(
                   alignment: AlignmentDirectional.centerEnd,
@@ -885,6 +924,7 @@ class _EditComputerDialogState extends State<_EditComputerDialog> {
                     ),
                     onPressed: () => setState(() {
                       _clearToken = true;
+                      _tokenError = null;
                       _token.clear();
                     }),
                     child: Text(l10n.desktopRelayTokenClear),

@@ -124,4 +124,62 @@ for (const variant of ['agent-host', 'bridge/dsh-go-bridge']) {
     assert.match(await remote.call('peers_work'), /You are in no room/, 'same key spelling on the other host cannot claim A or its unbound B seat');
     assert.deepEqual(a.operations, []); assert.deepEqual(b.operations, []);
   });
+
+  // Only positive ordinary lifecycle checks. All sessions and rooms below
+  // belong to this synthetic local fake, and no external network exists.
+  test(`${variant}: all matching persisted rooms and later local seats reattach`, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-room-multi-local-'));
+    let host;
+    t.after(async () => { await host?.close(); await rm(root, {recursive: true, force: true}); });
+    host = await boot(root);
+    const other = host.add('fixture-first'), target = host.add('fixture-later');
+    await host.rooms.open({title:'unrelated fixture room', members:[{agent:'dsh',session:other.key}], cwd:root});
+    const multi = await host.rooms.open({title:'two local seats fixture', members:[
+      {agent:'dsh',session:other.key}, {agent:'dsh',session:target.key},
+    ], cwd:root});
+    const later = await host.rooms.open({title:'another fixture room', members:[{agent:'dsh',session:target.key}], cwd:root});
+    await host.close(); host = await boot(root);
+    host.add('fixture-first');
+    const restored = host.add('fixture-later');
+    assert.equal(host.peers.localSession(restored.key)?.key, restored.key, 'later known local peer is found');
+    let firstResult, laterResult;
+    await assert.doesNotReject(async () => {
+      firstResult = await restored.call('peers_work', {room:multi});
+    }, 'a verified later seat must be available in its persisted room');
+    assert.match(firstResult, /two local seats fixture/);
+    await assert.doesNotReject(async () => {
+      laterResult = await restored.call('peers_work', {room:later});
+    }, 'all matching persisted rooms must recover for the same verified local peer');
+    assert.match(laterResult, /another fixture room/);
+    assert.deepEqual(host.operations, []);
+  });
+
+  test(`${variant}: verified reattachment publishes fresh ordinary local presence`, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-room-presence-local-'));
+    let host;
+    t.after(async () => { await host?.close(); await rm(root, {recursive: true, force: true}); });
+    host = await boot(root);
+    const target = host.add('fixture-presence');
+    const room = await host.rooms.open({title:'presence fixture', members:[{agent:'dsh',session:target.key}], cwd:root});
+    await host.close(); host = await boot(root);
+    const row = () => [...host.node.feed('hive').entries.values()]
+      .map(([,body]) => body.here).findLast(Boolean)?.sessions.find(s => s.key === target.key);
+    async function observe(check) {
+      for (let i=0;i<100;i++) {
+        const seen=row();
+        if (seen && check(seen)) return seen;
+        await new Promise(resolve=>setTimeout(resolve,20));
+      }
+      return undefined;
+    }
+    host.rooms.look();
+    const asleep = await observe(s => s.room === room && !Object.hasOwn(s,'title'));
+    assert.ok(asleep, 'initial known persisted fixture was represented by its dormant row');
+    const reopened = host.add('fixture-presence');
+    host.rooms.resumed(reopened.key);
+    const current = await observe(s => s.room === room && Object.hasOwn(s,'title'));
+    assert.ok(current, 'successful exact live reattachment republishes the ordinary live session row');
+    assert.equal(current.key,reopened.key);
+    assert.deepEqual(host.operations, []);
+  });
 }

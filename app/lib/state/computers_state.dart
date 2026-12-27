@@ -23,6 +23,7 @@ class PairedComputer {
     required this.key,
     this.addresses = const [],
     this.relay,
+    this.relayBindingPending = false,
   });
 
   static PairedComputer? fromJson(Object? json) {
@@ -44,6 +45,7 @@ class PairedComputer {
         key: key,
         addresses: [if (addresses is List) ...addresses.whereType<String>()],
         relay: relay,
+        relayBindingPending: json.containsKey('relayBindingPending') && json['relayBindingPending'] != false,
       );
     } on FormatException {
       return null;
@@ -63,13 +65,24 @@ class PairedComputer {
   /// Optional canonical `http(s)://...` gateway relay URL for out-of-LAN fallback.
   final String? relay;
 
-  PairedComputer copyWith({String? name, List<String>? addresses, String? relay, bool clearRelay = false}) =>
+  /// A durable credential update is incomplete; do not open a retained link.
+  /// Older records without this non-secret marker keep their original behavior.
+  final bool relayBindingPending;
+
+  PairedComputer copyWith({
+    String? name,
+    List<String>? addresses,
+    String? relay,
+    bool clearRelay = false,
+    bool? relayBindingPending,
+  }) =>
       PairedComputer(
         id: id,
         name: name ?? this.name,
         key: key,
         addresses: addresses ?? this.addresses,
         relay: clearRelay ? null : relay ?? this.relay,
+        relayBindingPending: relayBindingPending ?? this.relayBindingPending,
       );
 
   GatewayTarget get target => GatewayTarget(key: key, addresses: addresses, relay: relay);
@@ -79,6 +92,7 @@ class PairedComputer {
     'key': key,
     'addresses': addresses,
     if (relay != null && relay!.isNotEmpty) 'relay': relay,
+    if (relayBindingPending) 'relayBindingPending': true,
   };
 }
 
@@ -141,6 +155,13 @@ class ComputersController extends Notifier<ComputersState> {
   Future<void>? _loadAttempt;
   Future<void> _writeQueue = Future.value();
   GatewayIdentity? _identity;
+  final _bindingEpochs = <String, int>{};
+
+  int _bindingEpoch(String id) => _bindingEpochs[id] ?? 0;
+  int _beginBindingIntent(String id) => _bindingEpochs[id] = _bindingEpoch(id) + 1;
+
+  bool _sameBinding(PairedComputer a, PairedComputer b) =>
+      a.id == b.id && a.key == b.key && a.relay == b.relay && a.relayBindingPending == b.relayBindingPending;
 
   @override
   ComputersState build() {
@@ -180,12 +201,61 @@ class ComputersController extends Notifier<ComputersState> {
     }
   }
 
+  // The same storage lane owns the endpoint record and its credential edits.
+  // Pairing handshakes and ordinary dials do not wait under this queue.
+  Future<T> _enqueueWrite<T>(Future<T> Function() action) {
+    final op = _writeQueue.then((_) => action());
+    _writeQueue = op.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return op;
+  }
+
+  void _checkOwner() {
+    if (!ref.mounted) throw const GatewayException('closed');
+  }
+
+  Future<void> _saveComputer(PairedComputer computer, {bool append = false, bool bump = false}) async {
+    final next = [
+      for (final each in state.computers)
+        if (each.id != computer.id) each else if (!append) computer,
+      if (append) computer,
+    ];
+    await _persist(
+      next,
+      relayRevisions: bump ? {
+        ...state.relayRevisions,
+        computer.id: state.relayRevision(computer.id) + 1,
+      } : null,
+    );
+  }
+
+  /// The pending marker reaches ordinary preferences before a credential is
+  /// written or removed. A failed/uncertain save stays pending instead of
+  /// reusing the retained credential for an unverified endpoint.
+  Future<void> _commitRelay(
+    PairedComputer next, {
+    String? token,
+    required bool clearToken,
+    bool append = false,
+    bool bump = true,
+  }) async {
+    await _saveComputer(next.copyWith(relayBindingPending: true), append: append);
+    _checkOwner();
+    final secrets = ref.read(secretStoreProvider);
+    if (token != null) {
+      await secrets.write(relayTokenKey(next.id), token);
+    } else if (clearToken) {
+      await secrets.delete(relayTokenKey(next.id));
+    }
+    _checkOwner();
+    await _saveComputer(next.copyWith(relayBindingPending: false), bump: bump);
+  }
+
   Future<void> _mutate(
     List<PairedComputer>? Function(List<PairedComputer> current) transform, {
     String? bumpRelayRevisionId,
     String? removeRelayRevisionId,
   }) {
-    final op = _writeQueue.then((_) async {
+    return _enqueueWrite(() async {
       await ready;
       if (!ref.mounted) return;
       final next = transform(state.computers);
@@ -201,8 +271,6 @@ class ComputersController extends Notifier<ComputersState> {
       }
       await _persist(next, relayRevisions: nextRevisions);
     });
-    _writeQueue = op.catchError((Object _) {});
-    return op;
   }
 
   /// This device's key; made the first time it is asked for.
@@ -226,10 +294,21 @@ class ComputersController extends Notifier<ComputersState> {
 
   /// Pairs with the computer [link] came from and keeps it. Throws [GatewayException].
   Future<PairedComputer> pair(GatewayPairLink link, {String? relayToken}) async {
+    final id = gatewayKeyHash(link.key);
+    final intent = _beginBindingIntent(id);
+    void checkIntent() {
+      _checkOwner();
+      if (_bindingEpoch(id) != intent) throw const GatewayException('unreachable', 'paired settings changed');
+    }
     await ready;
+    checkIntent();
     final trimmedToken = relayToken?.trim();
     final effectiveToken = trimmedToken != null && trimmedToken.isNotEmpty ? trimmedToken : null;
+    if (state.byId(id)?.relayBindingPending == true && link.relay != null && effectiveToken == null) {
+      throw const GatewayException('relay-settings-pending');
+    }
     final dialer = await _dialer();
+    checkIntent();
     String? used;
     final session = await dialer.dial(
       GatewayTarget(key: link.key, addresses: link.addresses, relay: link.relay, relayToken: effectiveToken),
@@ -238,55 +317,118 @@ class ComputersController extends Notifier<ComputersState> {
     );
     final name = session.host.name.isNotEmpty ? session.host.name : link.name;
     await session.close();
-    final id = gatewayKeyHash(link.key);
-    final previous = state.byId(id);
-    final secrets = ref.read(secretStoreProvider);
-    final prevTokenRaw = previous == null ? null : await secrets.read(relayTokenKey(id));
-    final prevToken = prevTokenRaw != null && prevTokenRaw.isNotEmpty ? prevTokenRaw : null;
-    String? nextToken = prevToken;
-    if (link.relay != null && effectiveToken != null) {
-      await secrets.write(relayTokenKey(id), effectiveToken);
-      nextToken = effectiveToken;
-    } else if (link.relay == null || (previous?.relay != null && previous!.relay != link.relay)) {
-      await secrets.delete(relayTokenKey(id));
-      nextToken = null;
-    }
-    final relayOrTokenChanged =
-        previous != null && (previous.relay != link.relay || nextToken != prevToken);
-    final computer = PairedComputer(
-      id: id,
-      name: name.isEmpty ? (used ?? link.relay ?? id) : name,
-      key: link.key,
-      addresses: [
-        ?used,
-        for (final each in link.addresses)
-          if (each != used) each,
-      ],
-      relay: link.relay,
-    );
-    await _mutate(
-      (computers) => [
-        for (final each in computers)
-          if (each.id != id) each,
-        computer,
-      ],
-      bumpRelayRevisionId: relayOrTokenChanged ? id : null,
-    );
-    return computer;
+    return _enqueueWrite(() async {
+      await ready;
+      checkIntent();
+      final previous = state.byId(id);
+      final computer = PairedComputer(
+        id: id,
+        name: name.isEmpty ? (used ?? link.relay ?? id) : name,
+        key: link.key,
+        addresses: [
+          ?used,
+          for (final each in link.addresses)
+            if (each != used) each,
+        ],
+        relay: link.relay,
+      );
+      final replace = link.relay != null && effectiveToken != null;
+      final clear = link.relay == null || (previous?.relay != null && previous!.relay != link.relay);
+      if (previous?.relayBindingPending == true && link.relay != null && !replace) {
+        throw const GatewayException('relay-settings-pending');
+      }
+      // Re-pairing the same known relay with its already saved token only
+      // updates host metadata. Unknown/unreadable values still use the marker.
+      if (replace && previous != null && !previous.relayBindingPending && previous.relay == computer.relay) {
+        var same = false;
+        try {
+          same = await ref.read(secretStoreProvider).read(relayTokenKey(id)) == effectiveToken;
+        } on Object {
+          // An explicit replacement can repair a refused read.
+        }
+        _checkOwner();
+        if (same) {
+          await _saveComputer(computer, append: true);
+          return state.byId(id) ?? computer;
+        }
+      }
+      if (replace || clear) {
+        await _commitRelay(
+          computer,
+          token: replace ? effectiveToken : null,
+          clearToken: clear,
+          append: true,
+          bump: previous != null,
+        );
+      } else {
+        if (previous?.relayBindingPending == true) throw const GatewayException('relay-settings-pending');
+        // A new record (or a record which previously had no relay) cannot
+        // establish ownership of a leftover token. Never guess or clear it.
+        if (previous?.relay == null) {
+          var knownEmpty = false;
+          try {
+            final old = await ref.read(secretStoreProvider).read(relayTokenKey(id));
+            knownEmpty = old == null || old.isEmpty;
+          } on Object {
+            // An unreadable slot is not proof of absence.
+          }
+          _checkOwner();
+          if (!knownEmpty) {
+            await _saveComputer(computer.copyWith(relayBindingPending: true), append: true);
+            throw const GatewayException('relay-settings-pending');
+          }
+        }
+        await _saveComputer(computer, append: true, bump: previous != null && previous.relay != computer.relay);
+      }
+      return state.byId(id) ?? computer;
+    });
   }
 
   /// A session with [computer]; the address that worked goes first the next time.
   Future<GatewaySession> dial(PairedComputer computer) async {
-    final savedToken = computer.relay == null
+    final epoch = _bindingEpoch(computer.id);
+    await ready;
+    _checkOwner();
+    final current = state.byId(computer.id);
+    if (current == null) throw const GatewayException('unknown');
+    if (current.relayBindingPending) throw const GatewayException('relay-settings-pending');
+    if (!_sameBinding(current, computer)) throw const GatewayException('unreachable', 'paired settings changed');
+    final revision = state.relayRevision(computer.id);
+    void checkBinding() {
+      _checkOwner();
+      final latest = state.byId(computer.id);
+      if (latest?.relayBindingPending == true) throw const GatewayException('relay-settings-pending');
+      if (latest == null || !_sameBinding(latest, current) || state.relayRevision(computer.id) != revision || _bindingEpoch(computer.id) != epoch) {
+        throw const GatewayException('unreachable', 'paired settings changed');
+      }
+    }
+
+    checkBinding();
+    final savedToken = current.relay == null
         ? null
-        : await ref.read(secretStoreProvider).read(relayTokenKey(computer.id));
+        : await ref.read(secretStoreProvider).read(relayTokenKey(current.id));
+    checkBinding();
     final relayToken = savedToken != null && savedToken.isNotEmpty ? savedToken : null;
+    final dialer = await _dialer();
+    // No asynchronous gap between this check and submitting the matched
+    // endpoint and credential to the dialer.
+    checkBinding();
     String? used;
-    final session = await (await _dialer()).dial(
-      GatewayTarget(key: computer.key, addresses: computer.addresses, relay: computer.relay, relayToken: relayToken),
+    final session = await dialer.dial(
+      GatewayTarget(key: current.key, addresses: current.addresses, relay: current.relay, relayToken: relayToken),
       onAddress: (address) => used = address,
     );
-    if (used != null && ref.mounted) _seenAt(computer.id, used!).ignore();
+    try {
+      checkBinding();
+    } catch (_) {
+      try {
+        await session.close();
+      } on Object {
+        // The stale binding is the reason this result cannot be adopted.
+      }
+      rethrow;
+    }
+    if (used != null && ref.mounted) _seenAt(current.id, used!).ignore();
     return session;
   }
 
@@ -305,8 +447,15 @@ class ComputersController extends Notifier<ComputersState> {
   });
 
   Future<bool> hasRelayToken(String id) async {
+    await ready;
+    if (!ref.mounted) return false;
+    final computer = state.byId(id);
+    if (computer == null || computer.relay == null || computer.relayBindingPending) return false;
+    final epoch = _bindingEpoch(id);
     final token = await ref.read(secretStoreProvider).read(relayTokenKey(id));
-    return token != null && token.isNotEmpty;
+    if (!ref.mounted) return false;
+    final latest = state.byId(id);
+    return latest != null && _sameBinding(computer, latest) && _bindingEpoch(id) == epoch && token != null && token.isNotEmpty;
   }
 
   /// Updates a paired computer's self-hosted relay URL and/or auth token.
@@ -326,38 +475,57 @@ class ComputersController extends Notifier<ComputersState> {
       final trimmed = relay.trim();
       if (trimmed.isNotEmpty) normalized = normalizeGatewayRelayUrl(trimmed);
     }
-    await ready;
-    final existing = state.byId(id);
-    if (existing == null) return;
+    final observed = state.byId(id);
+    final requestedRelay = clearRelay ? null : (normalized ?? observed?.relay);
+    final suppliedToken = relayToken?.trim().isNotEmpty == true;
+    final reserved = suppliedToken ||
+        clearToken ||
+        requestedRelay != observed?.relay ||
+        (observed?.relayBindingPending == true && requestedRelay == null);
+    if (reserved) _beginBindingIntent(id);
+    return _enqueueWrite(() async {
+      await ready;
+      if (!ref.mounted) return;
+      final existing = state.byId(id);
+      if (existing == null) return;
 
-    final nextRelay = clearRelay ? null : (normalized ?? existing.relay);
-    final relayChanged = nextRelay != existing.relay;
-    final trimmedToken = relayToken?.trim();
-    final newToken = trimmedToken != null && trimmedToken.isNotEmpty ? trimmedToken : null;
+      final nextRelay = clearRelay ? null : (normalized ?? existing.relay);
+      final relayChanged = nextRelay != existing.relay;
+      final trimmedToken = relayToken?.trim();
+      final newToken = trimmedToken != null && trimmedToken.isNotEmpty && nextRelay != null ? trimmedToken : null;
+      final clear = clearRelay || nextRelay == null || clearToken || relayChanged;
+      if (existing.relayBindingPending && newToken == null && !clearToken && !clearRelay) {
+        throw const GatewayException('relay-settings-pending');
+      }
+      if (newToken == null && !clear) {
+        if (existing.relayBindingPending) throw const GatewayException('relay-settings-pending');
+        return;
+      }
 
-    final secrets = ref.read(secretStoreProvider);
-    final prevTokenRaw = await secrets.read(relayTokenKey(id));
-    final prevToken = prevTokenRaw != null && prevTokenRaw.isNotEmpty ? prevTokenRaw : null;
-    String? effectiveNextToken = prevToken;
-    if (clearRelay || nextRelay == null) {
-      await secrets.delete(relayTokenKey(id));
-      effectiveNextToken = null;
-    } else if (newToken != null) {
-      await secrets.write(relayTokenKey(id), newToken);
-      effectiveNextToken = newToken;
-    } else if (clearToken || relayChanged) {
-      await secrets.delete(relayTokenKey(id));
-      effectiveNextToken = null;
-    }
-    final shouldBump = relayChanged || newToken != null || effectiveNextToken != prevToken;
+      // Saving an unchanged empty relay (for example, renaming a LAN host)
+      // is not a new credential mutation. Only explicit recovery/changes
+      // need to invalidate the current connection.
+      if (newToken == null && !relayChanged && !clearToken && !existing.relayBindingPending && nextRelay == null) return;
 
-    await _mutate(
-      (computers) => [
-        for (final each in computers)
-          if (each.id == id) each.copyWith(relay: nextRelay, clearRelay: clearRelay) else each,
-      ],
-      bumpRelayRevisionId: shouldBump ? id : null,
-    );
+      if (newToken == null && !relayChanged && !existing.relayBindingPending && clearToken) {
+        var alreadyEmpty = false;
+        try {
+          final previous = await ref.read(secretStoreProvider).read(relayTokenKey(id));
+          alreadyEmpty = previous == null || previous.isEmpty;
+        } on Object {
+          // An explicit clear can repair a refused read.
+        }
+        _checkOwner();
+        if (alreadyEmpty) return;
+      }
+
+      if (!reserved) _beginBindingIntent(id);
+      await _commitRelay(
+        existing.copyWith(relay: nextRelay, clearRelay: nextRelay == null),
+        token: newToken,
+        clearToken: clear,
+      );
+    });
   }
 
   Future<void> rename(String id, String name) async {
@@ -371,14 +539,24 @@ class ComputersController extends Notifier<ComputersState> {
     );
   }
 
-  Future<void> remove(String id) async {
-    await _mutate(
-      (computers) => [...computers.where((each) => each.id != id)],
-      removeRelayRevisionId: id,
+  Future<void> remove(String id) {
+    _beginBindingIntent(id);
+    return _enqueueWrite(() async {
+      await ready;
+    if (!ref.mounted) return;
+    final revisions = Map<String, int>.of(state.relayRevisions)..remove(id);
+    await _persist(
+      [...state.computers.where((each) => each.id != id)],
+      relayRevisions: revisions,
     );
+    _checkOwner();
     await ref.read(secretStoreProvider).delete(relayTokenKey(id));
-    unawaited(ref.read(activeHostProvider.notifier).forget((host) => host == HostRef.computer(id)));
+    if (ref.mounted) {
+      unawaited(ref.read(activeHostProvider.notifier).forget((host) => host == HostRef.computer(id)));
+    }
+    });
   }
+
 }
 
 final computersProvider = NotifierProvider<ComputersController, ComputersState>(ComputersController.new);
